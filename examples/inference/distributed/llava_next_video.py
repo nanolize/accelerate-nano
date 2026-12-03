@@ -1,17 +1,4 @@
-# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
+# Copyright 2025 The HuggingFace Inc. team. Licensed under the Apache License, Version 2.0.
 import json
 import os
 import pathlib
@@ -34,91 +21,58 @@ START_TIME = time.strftime("%Y%m%d_%H%M%S")
 DTYPE_MAP = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
-"""
-Example:
-
-accelerate launch llava_next_video.py
-"""
-
-
 def save_results(output_queue: queue.Queue, output_dir: pathlib.Path):
+    """Writes each queued (prompt, video, generated_text) as JSON to `example_{n}`, until None is queued."""
     count = 0
     while True:
         try:
             item = output_queue.get(timeout=5)
-            if item is None:
-                break
-            prompt, video, generated_text = item
-            example_file = f"example_{count}"
-            temp_dir = os.path.join(output_dir, example_file)
-
-            metadata = {"prompt": prompt, "video": video, "generated_text": generated_text}
-            with open(temp_dir, "w") as f:
-                json.dump(metadata, f, indent=4)
-            count += 1
-
         except queue.Empty:
             continue
+        if item is None:
+            break
+        prompt, video, generated_text = item
+        with open(os.path.join(output_dir, f"example_{count}"), "w") as f:
+            json.dump({"prompt": prompt, "video": video, "generated_text": generated_text}, f, indent=4)
+        count += 1
 
 
 def get_batches(processed_videos, batch_size):
-    num_batches = (len(processed_videos) + batch_size - 1) // batch_size
-    batches = []
-
-    for i in range(num_batches):
-        start_index = i * batch_size
-        end_index = min((i + 1) * batch_size, len(processed_videos))
-        batch = processed_videos[start_index:end_index]
-        batches.append(batch)
-
-    return batches
+    return [processed_videos[i : i + batch_size] for i in range(0, len(processed_videos), batch_size)]
 
 
 def read_video_pyav(container, indices):
-    """
-    Decode the video with PyAV decoder.
-    Args:
-        container (`av.container.input.InputContainer`): PyAV container.
-        indices (`List[int]`): List of frame indices to decode.
-    Returns:
-        result (np.ndarray): np array of decoded frames of shape (num_frames, height, width, 3).
-    """
+    """Decodes the frames at `indices` (sorted) into an array of shape (num_frames, height, width, 3)."""
     frames = []
     container.seek(0)
-    start_index = indices[0]
-    end_index = indices[-1]
     for i, frame in enumerate(container.decode(video=0)):
-        if i > end_index:
+        if i > indices[-1]:
             break
-        if i >= start_index and i in indices:
+        if i >= indices[0] and i in indices:
             frames.append(frame)
     return np.stack([x.to_ndarray(format="rgb24") for x in frames])
 
 
 def get_video_paths(video_dir):
-    """Get paths to all video files in the directory and its subdirectories."""
-    video_extensions = (".mp4", ".avi", ".mov", ".mkv")  # Add more extensions if needed
-    video_paths = []
-
-    for root, _, files in os.walk(video_dir):
-        for file in files:
-            if file.lower().endswith(video_extensions):
-                video_paths.append(os.path.join(root, file))
-
-    return video_paths
+    """Recursively lists the video files of the directory."""
+    video_extensions = (".mp4", ".avi", ".mov", ".mkv")
+    return [
+        os.path.join(root, file)
+        for root, _, files in os.walk(video_dir)
+        for file in files
+        if file.lower().endswith(video_extensions)
+    ]
 
 
 def process_videos(video_paths, processor, prompt, frames_per_video):
-    """Process a batch of videos and prepare them for the model."""
+    """Returns the model inputs for `frames_per_video` evenly spaced frames of each video, skipping unreadable ones."""
     batch_inputs = []
-
     for video_path in video_paths:
         try:
             with av.open(video_path) as container:
                 total_frames = container.streams.video[0].frames
                 indices = np.arange(0, total_frames, total_frames / frames_per_video).astype(int)
                 clip = read_video_pyav(container, indices)
-
                 processed = processor(text=prompt, videos=clip, return_tensors="pt")
                 batch_inputs.append(
                     {
@@ -127,11 +81,8 @@ def process_videos(video_paths, processor, prompt, frames_per_video):
                         "video": video_path,
                     }
                 )
-
         except Exception as e:
             print(f"Error processing video {video_path}: {str(e)}")
-            continue
-
     return batch_inputs
 
 
@@ -146,7 +97,6 @@ def main(
     num_workers: int = 1,
     low_mem: bool = True,
 ):
-    # Start up the distributed environment without needing the Accelerator.
     distributed_state = PartialState()
 
     processor = LlavaNextVideoProcessor.from_pretrained(model_name)
@@ -162,14 +112,13 @@ def main(
             print(f"Directory '{save_dir}' already exists.")
 
     videos_dir = snapshot_download(repo_id="malterei/LLaVA-Video-small-swift", repo_type="dataset")
-    video_paths = get_video_paths(videos_dir)
-    processed_videos = process_videos(video_paths, processor, prompt, frames_per_video)
+    processed_videos = process_videos(get_video_paths(videos_dir), processor, prompt, frames_per_video)
     batches = get_batches(processed_videos, batch_size)
 
     output_queue = queue.Queue()
     save_thread = ThreadPoolExecutor(max_workers=num_workers)
     save_future = save_thread.submit(save_results, output_queue, save_dir)
-    for _, batch_raw in tqdm(enumerate(batches), total=len(batches)):
+    for batch_raw in tqdm(batches):
         try:
             with distributed_state.split_between_processes(batch_raw) as batched_inputs:
                 for batch in batched_inputs:

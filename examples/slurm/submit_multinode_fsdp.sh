@@ -4,24 +4,16 @@
 #SBATCH -D .
 #SBATCH --output=O-%x.%j
 #SBATCH --error=E-%x.%j
-#SBATCH --nodes=4                   # number of nodes
-#SBATCH --ntasks-per-node=1         # number of MP tasks
-#SBATCH --gres=gpu:4                # number of GPUs per node
-#SBATCH --cpus-per-task=160         # number of cores per tasks
-#SBATCH --time=01:59:00             # maximum execution time (HH:MM:SS)
+#SBATCH --nodes=4
+#SBATCH --ntasks-per-node=1
+#SBATCH --gres=gpu:4
+#SBATCH --cpus-per-task=160
+#SBATCH --time=01:59:00
 
-######################
-### Set environment ###
-######################
 source activateEnvironment.sh
 export GPUS_PER_NODE=4
-######################
 
-######################
-#### Set network #####
-######################
 head_node_ip=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -n 1)
-######################
 export ACCELERATE_DIR="${ACCELERATE_DIR:-/accelerate}"
 
 export LAUNCHER="accelerate launch \
@@ -37,7 +29,7 @@ export SCRIPT_ARGS=" \
     --mixed_precision fp16 \
     --output_dir ${ACCELERATE_DIR}/examples/output \
     "
-    
-# This step is necessary because accelerate launch does not handle multiline arguments properly
+
+# accelerate launch does not handle multiline arguments properly, hence the single variable.
 export CMD="$LAUNCHER $SCRIPT $SCRIPT_ARGS" 
 srun $CMD

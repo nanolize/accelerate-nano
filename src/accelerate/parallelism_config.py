@@ -1,17 +1,7 @@
-#
 # Copyright 2025 The HuggingFace Inc. team. All rights reserved.
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file of the repository.
 
+import copy
 import os
 import warnings
 from dataclasses import dataclass
@@ -28,44 +18,14 @@ from accelerate.utils.dataclasses import (
 if TYPE_CHECKING:
     from accelerate import Accelerator
 
+# the order of the dimensions in the device mesh
+_MESH_ORDER = ["dp_replicate", "dp_shard", "cp", "sp", "tp"]
+
 
 @dataclass
 class ParallelismConfig:
-    """
-    A dataclass to configure parallelisms applied to the model. Inspired by torchtitan's `ParallelDims`
-    https://github.com/pytorch/torchtitan/blob/main/torchtitan/distributed/parallel_dims.py
-
-    Args:
-        dp_replicate_size (`int`, defaults to `1`):
-            The size of the data parallel group. If `dp_replicate_size` is set to 1, the data parallel replication
-            group will not be used.
-        dp_shard_size (`int`, defaults to `1`):
-            The size of the model shard group. If `dp_replicate_size > 1` and `tp_size > 1`, `dp_shard_size` must also
-            be greater than 1, as composing DDP + TP is currently not supported.
-        tp_size (`int`, defaults to `1`):
-            The size of the tensor parallel group. If `tp_size` is set to `1`, the tensor parallel group will not be
-            used.
-        tp_handler (`~utils.TorchTensorParallelConfig`, defaults to `None`):
-            The handler for the tensor parallel group.
-        cp_size (`int`, defaults to `1`):
-            The size of the context parallel group. Currently not supported, but reserved for future use and enabled
-            for downstream libraries.
-        cp_backend (`str`, defaults to `torch`):
-            Which CP backend to use: `torch` (FSDP2)
-        sp_size (`int`, defaults to `1`):
-            The size of the sequence parallel group.
-        sp_backend (`str`, defaults to `deepspeed`):
-            Which SP backend to use:`deepspeed` (ALST/Ulysses)
-
-    You may obtain different distributed data parallel paradigms by configuring `dp_replicate_size` and `dp_shard_size`
-    together:
-        - `dp_replicate_size == 1` and `dp_shard_size > 1`, we obtain Fully Sharded Data Parallel (FSDP).
-        - `dp_replicate_size > 1` and `dp_shard_size > 1`, we obtain Hybrid Sharded Data Parallel (HSDP).
-        - `dp_replicate_size > 1` and `dp_shard_size == 1` is an invalid configuration, to use pure DP, use
-          `DistributedDataParallelKwargs` instead.
-
-    """
-
+    # A size left to None is read from PARALLELISM_CONFIG_<NAME> and defaults to 1 (the dimension is off).
+    # dp_replicate > 1 with dp_shard > 1 is HSDP, dp_shard > 1 alone FSDP; cp and sp exclude each other.
     dp_replicate_size: Optional[int] = None
     dp_shard_size: Optional[int] = None
     tp_size: Optional[int] = None
@@ -74,7 +34,6 @@ class ParallelismConfig:
     sp_size: Optional[int] = None
     sp_backend: Literal["deepspeed"] = None
 
-    # we use Union because we might support other x parallel plugins (i.e. deepspeed, etc)
     tp_handler: Union[None, TorchTensorParallelConfig] = None
     cp_handler: Union[None, TorchContextParallelConfig] = None
     sp_handler: Union[None, DeepSpeedSequenceParallelConfig] = None
@@ -97,125 +56,83 @@ class ParallelismConfig:
         )
 
     def to_json(self):
-        import copy
-
-        _non_serializable_fields = ["device_mesh"]
-
         return copy.deepcopy(
             {
                 k: copy.deepcopy(v.__dict__) if hasattr(v, "__dict__") else v
                 for k, v in self.__dict__.items()
-                if k not in _non_serializable_fields
+                if k != "device_mesh"
             }
         )
 
+    def _enabled(self, *names):
+        sizes = self.__dict__
+        return [name for name in names if sizes[name + "_size"] > 1]
+
+    def _size(self, name):
+        return getattr(self, f"{name}_size")
+
     @property
     def dp_dim_names(self):
-        """Names of enabled dimensions across which data parallelism is applied."""
-        dims = []
-        if self.dp_replicate_enabled:
-            dims += ["dp_replicate"]
-        if self.dp_shard_enabled:
-            dims += ["dp_shard"]
-        return dims
+        return self._enabled("dp_replicate", "dp_shard")
 
     @property
     def non_dp_dim_names(self):
-        """Names of enabled dimensions which will receive the same batch (non-data parallel dimensions)."""
-        dims = []
-        if self.tp_enabled:
-            dims += ["tp"]
-        if self.cp_enabled:
-            dims += ["cp"]
-        if self.sp_enabled:
-            dims += ["sp"]
-        return dims
+        # the dimensions whose ranks all get the same batch
+        return self._enabled("tp", "cp", "sp")
 
     @property
     def dp_shard_cp_dim_names(self):
-        """Names of enabled dimensions which will be flattened into a joint mesh across which is model sharded in FSDP."""
-        dims = []
-        if self.dp_shard_enabled:
-            dims += ["dp_shard"]
-        if self.cp_enabled:
-            dims += ["cp"]
-        return dims
+        # flattened into the joint mesh FSDP shards the model across
+        return self._enabled("dp_shard", "cp")
 
     @property
     def dp_cp_dim_names(self):
-        """Names of enabled dimensions across which loss should be averaged"""
-        dims = []
-        if self.dp_replicate_enabled:
-            dims += ["dp_replicate"]
-        if self.dp_shard_enabled:
-            dims += ["dp_shard"]
-        if self.cp_enabled:
-            dims += ["cp"]
-        return dims
+        # the dimensions the loss is averaged across
+        return self._enabled("dp_replicate", "dp_shard", "cp")
 
     @property
     def fsdp_dim_names(self):
-        """Names of enabled dimensions across which FSDP is applied, including data parallel replication."""
-        dims = []
-        if self.dp_replicate_enabled:
-            dims += ["dp_replicate"]
-        dims += ["dp_shard_cp"]
-        return dims
+        return self._enabled("dp_replicate") + ["dp_shard_cp"]
 
     @property
     def total_size(self):
-        """The total size of the parallelism configuration, which is the product of all sizes."""
-        return self.dp_replicate_size * self.dp_shard_size * self.tp_size * self.cp_size * self.sp_size
+        return self.data_parallel_size * self.non_data_parallel_size
 
     @property
     def non_data_parallel_size(self):
-        """The size of the non-data parallel dimensions, which is the product of tensor and context parallel sizes."""
         return self.tp_size * self.cp_size * self.sp_size
 
     @property
     def data_parallel_size(self):
-        """The size of the data parallel dimensions, which is the product of data parallel replication and"""
         return self.dp_replicate_size * self.dp_shard_size
 
     @property
     def dp_replicate_enabled(self):
-        """True if data parallel replication is enabled, i.e. `dp_replicate_size > 1`."""
         return self.dp_replicate_size > 1
 
     @property
     def dp_shard_enabled(self):
-        """True if data parallel sharding is enabled, i.e. `dp_shard_size > 1`."""
         return self.dp_shard_size > 1
 
     @property
     def tp_enabled(self):
-        """True if tensor parallelism is enabled, i.e. `tp_size > 1`."""
         return self.tp_size > 1
 
     @property
     def cp_enabled(self):
-        """True if context parallelism is enabled, i.e. `cp_size > 1`."""
         return self.cp_size > 1
 
     @property
     def sp_enabled(self):
-        """True if context parallelism is enabled, i.e. `sp_size > 1`."""
         return self.sp_size > 1
 
     @property
     def active_mesh_dims(self):
-        """Names of all active mesh dimensions."""
         return self.dp_dim_names + self.non_dp_dim_names
 
     def build_device_mesh(self, device_type: str):
-        """Builds a device mesh for the given device type based on the parallelism configuration.
-        This method will also create required joint meshes (e.g. `dp_shard_cp`, `dp_cp`, `dp`).
-
-        Args:
-            device_type (`str`): The type of device for which to build the mesh, e
-        """
-        # Skip mesh creation for DeepSpeed SP - DeepSpeed handles its own SP groups
-        # Only skip when SP is actually enabled (sp_size > 1), otherwise user might still want TP/CP/FSDP
+        # Also creates the joint meshes "dp", "dp_shard_cp" and "dp_cp". None when no dimension is
+        # enabled, and with DeepSpeed sequence parallelism, where DeepSpeed makes its own groups.
         if self.sp_backend == "deepspeed" and self.sp_size > 1:
             return None
 
@@ -225,103 +142,72 @@ class ParallelismConfig:
         if len(mesh) == 0:
             return None
         mesh_dim_names, mesh_shape = mesh
-        device_mesh = init_device_mesh(
-            device_type,
-            mesh_shape,
-            mesh_dim_names=mesh_dim_names,
-        )
-        if self.dp_dim_names:
-            device_mesh[self.dp_dim_names]._flatten("dp")
-        if self.dp_shard_cp_dim_names:
-            device_mesh[self.dp_shard_cp_dim_names]._flatten("dp_shard_cp")
-        if self.dp_cp_dim_names:
-            device_mesh[self.dp_cp_dim_names]._flatten("dp_cp")
+        device_mesh = init_device_mesh(device_type, mesh_shape, mesh_dim_names=mesh_dim_names)
+        for joint_name, dim_names in (
+            ("dp", self.dp_dim_names),
+            ("dp_shard_cp", self.dp_shard_cp_dim_names),
+            ("dp_cp", self.dp_cp_dim_names),
+        ):
+            if dim_names:
+                device_mesh[dim_names]._flatten(joint_name)
 
         return device_mesh
 
     def get_device_mesh(self, device_type: Optional[str] = None):
         if self.device_mesh is None:
-            if device_type is not None:
-                self.device_mesh = self.build_device_mesh(device_type)
-            else:
+            if device_type is None:
                 raise ValueError("You need to pass a device_type e.g cuda to build the device mesh")
-        else:
-            if device_type is not None:
-                if self.device_mesh.device_type != device_type:
-                    raise ValueError(
-                        f"The device_mesh is already created with device type {self.device_mesh.device_type}. However, you are trying to get a device mesh with device_type {device_type}. Please check if you correctly initialized your device_mesh"
-                    )
+            self.device_mesh = self.build_device_mesh(device_type)
+        elif device_type is not None and self.device_mesh.device_type != device_type:
+            raise ValueError(
+                f"The device_mesh is already created with device type {self.device_mesh.device_type}. However, you are trying to get a device mesh with device_type {device_type}. Please check if you correctly initialized your device_mesh"
+            )
         return self.device_mesh
 
     def _get_mesh(self) -> tuple[tuple[int, ...], tuple[str, ...]]:
-        """Generate mesh shape and dimension names for torch.distributed.init_device_mesh()."""
-
-        # Build mesh dimensions dictionary
-        mesh_dims = {parallelism: self._sizes[parallelism] for parallelism in self.active_mesh_dims}
-
-        # Apply canonical ordering
-        mesh_order = ["dp_replicate", "dp_shard", "cp", "sp", "tp"]
-        sorted_items = sorted(
-            mesh_dims.items(),
-            key=lambda x: (mesh_order.index(x[0])),
-        )
-        return tuple(zip(*sorted_items))
+        # (dimension names, sizes) of the enabled dimensions, or () when there is none
+        names = sorted(self.active_mesh_dims, key=_MESH_ORDER.index)
+        return tuple(zip(*((name, self._sizes[name]) for name in names)))
 
     def __post_init__(self):
-        # Basic size validation
-        if self.dp_replicate_size is None:
-            self.dp_replicate_size = int(os.environ.get("PARALLELISM_CONFIG_DP_REPLICATE_SIZE", "1"))
-        if self.dp_shard_size is None:
-            self.dp_shard_size = int(os.environ.get("PARALLELISM_CONFIG_DP_SHARD_SIZE", "1"))
-        if self.tp_size is None:
-            self.tp_size = int(os.environ.get("PARALLELISM_CONFIG_TP_SIZE", "1"))
-        if self.cp_size is None:
-            self.cp_size = int(os.environ.get("PARALLELISM_CONFIG_CP_SIZE", "1"))
+        for name in ("dp_replicate", "dp_shard", "tp", "cp", "sp"):
+            if self._size(name) is None:
+                setattr(self, f"{name}_size", int(os.environ.get(f"PARALLELISM_CONFIG_{name.upper()}_SIZE", "1")))
         if self.cp_backend is None:
             self.cp_backend = os.environ.get("PARALLELISM_CONFIG_CP_BACKEND", "torch")
-        if self.sp_size is None:
-            self.sp_size = int(os.environ.get("PARALLELISM_CONFIG_SP_SIZE", "1"))
         if self.sp_backend is None:
             self.sp_backend = os.environ.get("PARALLELISM_CONFIG_SP_BACKEND", "deepspeed")
 
-        if self.tp_size > 1:
-            if self.tp_handler is None:
-                self.tp_handler = TorchTensorParallelConfig()
+        if self.tp_size > 1 and self.tp_handler is None:
+            self.tp_handler = TorchTensorParallelConfig()
 
         if self.cp_size > 1:
             if self.cp_handler is None:
                 self.cp_handler = TorchContextParallelConfig()
             else:
-                cp_backends_config_map = dict(
-                    torch=TorchContextParallelConfig,
-                )
-                if not isinstance(self.cp_handler, cp_backends_config_map[self.cp_backend]):
+                handler_class = {"torch": TorchContextParallelConfig}[self.cp_backend]
+                if not isinstance(self.cp_handler, handler_class):
                     raise ValueError(
-                        f"ParallelismConfig's cp_backend={self.cp_backend} requires {cp_backends_config_map[self.cp_backend]}, but cp_handler was set to {type(self.cp_handler)}"
+                        f"ParallelismConfig's cp_backend={self.cp_backend} requires {handler_class}, but cp_handler was set to {type(self.cp_handler)}"
                     )
 
-        if self.sp_size > 1:
-            if self.sp_handler is None:
-                self.sp_handler = DeepSpeedSequenceParallelConfig()
-        if self.dp_replicate_size < 1:
-            raise ValueError(f"dp_replicate_size must be at least 1, but got {self.dp_replicate_size}")
-        if self.dp_shard_size < 1:
-            raise ValueError(f"dp_shard_size must be at least 1, but got {self.dp_shard_size}")
-        if self.tp_size < 1:
-            raise ValueError(f"tp_size must be at least 1, but got {self.tp_size}")
-        if self.cp_size < 1:
-            raise ValueError(f"cp_size must be at least 1, but got {self.cp_size}")
-        valid_cp_backends = ["torch"]
-        if self.cp_backend not in valid_cp_backends:
-            raise ValueError(f"cp_backend must be one of {valid_cp_backends}, but got {self.cp_backend}")
+        if self.sp_size > 1 and self.sp_handler is None:
+            self.sp_handler = DeepSpeedSequenceParallelConfig()
 
-        if self.sp_size < 1:
-            raise ValueError(f"sp_size must be at least 1, but got {self.sp_size}")
-        valid_sp_backends = ["deepspeed"]
-        if self.sp_backend not in valid_sp_backends:
-            raise ValueError(f"sp_backend must be one of {valid_sp_backends}, but got {self.sp_backend}")
+        for name, backends in (
+            ("dp_replicate", None),
+            ("dp_shard", None),
+            ("tp", None),
+            ("cp", ["torch"]),
+            ("sp", ["deepspeed"]),
+        ):
+            if self._size(name) < 1:
+                raise ValueError(f"{name}_size must be at least 1, but got {self._size(name)}")
+            if backends and getattr(self, f"{name}_backend") not in backends:
+                raise ValueError(
+                    f"{name}_backend must be one of {backends}, but got {getattr(self, f'{name}_backend')}"
+                )
 
-        # CP and SP are mutually exclusive
         if self.cp_size > 1 and self.sp_size > 1:
             raise ValueError(
                 "Context Parallelism (CP) and Sequence Parallelism (SP) are mutually exclusive. "
@@ -335,13 +221,7 @@ class ParallelismConfig:
                 "Please set dp_shard_size > 1 and dp_replicate_size == 1 to compose FSDP + CP for 2D parallel, "
                 "or set dp_replicate_size == 1 and dp_shard_size > 1 to compose HSDP + CP for 3D parallel."
             )
-        self._sizes = {
-            "dp_replicate": self.dp_replicate_size,
-            "dp_shard": self.dp_shard_size,
-            "tp": self.tp_size,
-            "cp": self.cp_size,
-            "sp": self.sp_size,
-        }
+        self._sizes = {name: self._size(name) for name in ("dp_replicate", "dp_shard", "tp", "cp", "sp")}
 
     def _set_size(self, parallelism: str, size: int):
         assert parallelism in self._sizes.keys(), f"Parallelism must be one of {self._sizes.keys()}"
@@ -349,31 +229,24 @@ class ParallelismConfig:
         setattr(self, f"{parallelism}_size", size)
 
     def _validate_accelerator(self, accelerator: "Accelerator"):
-        _warnings = set()
         if not accelerator.multi_device and self.total_size == 1:
-            # No distributed setup, valid parallelism config
             return
 
-        # We need this to ensure DDP works
+        # DDP needs a data parallel dimension over all the processes.
         if self.total_size == 1:
             self._set_size("dp_replicate", accelerator.num_processes)
 
-        # For DeepSpeed SP, DeepSpeed handles global process groups internally.
-        # Skip the total_size == num_processes validation since:
-        # 1. DeepSpeed manages SP groups globally via initialize_sequence_parallel()
-        # 2. num_processes is per-node in multi-node, but total_size is local parallelism config
-        # 3. The actual global parallelism (SP × DP) is handled by DeepSpeed's process groups
-        if self.sp_backend == "deepspeed" and self.sp_size > 1:
-            pass
-        elif self.total_size != accelerator.num_processes:
+        # DeepSpeed makes the sequence parallel groups itself, across nodes, so the sizes need not multiply
+        # to the number of processes.
+        deepspeed_sp = self.sp_backend == "deepspeed" and self.sp_size > 1
+        if not deepspeed_sp and self.total_size != accelerator.num_processes:
             raise ValueError(
                 f"ParallelismConfig total_size ({self.total_size}) does not match "
                 f"num_processes ({accelerator.num_processes}). Please adjust dp_replicate_size/ "
                 f"dp_shard_size/tp_size/cp_size/sp_size."
             )
 
-        # FSDP shards across the joint `dp_shard_cp` mesh dimension, which only exists when `dp_shard` or `cp` is
-        # enabled; with neither, preparation fails later with an opaque `KeyError` from `device_mesh`.
+        # Without one of them the joint `dp_shard_cp` dimension FSDP shards across does not exist.
         if accelerator.is_fsdp2 and not self.dp_shard_enabled and not self.cp_enabled:
             raise ValueError(
                 "FSDP is enabled but the parallelism config has no dimension for FSDP to shard across (both "
@@ -392,14 +265,13 @@ class ParallelismConfig:
                 f"ParallelismConfig is only compatible DistributedType.FSDP (version 2) or DistributedType.Multi{{Device}} or DistributedType.DEEPSPEED, but got {accelerator.distributed_type}."
             )
 
-        for parallelism, size in self._sizes.items():
-            if size == 1 and getattr(self, f"{parallelism}_handler", None) is not None:
-                _warnings.add(
-                    f"ParallelismConfig.{parallelism}_handler is set, but {parallelism}_size is set to 1. This handler will be ignored."
-                )
-
-        if _warnings and accelerator.is_main_process:
+        ignored_handlers = [
+            f"ParallelismConfig.{name}_handler is set, but {name}_size is set to 1. This handler will be ignored."
+            for name, size in self._sizes.items()
+            if size == 1 and getattr(self, f"{name}_handler", None) is not None
+        ]
+        if ignored_handlers and accelerator.is_main_process:
             warnings.warn(
-                "ParallelismConfig has the following warnings:\n" + "\n".join(_warnings),
+                "ParallelismConfig has the following warnings:\n" + "\n".join(ignored_handlers),
                 UserWarning,
             )

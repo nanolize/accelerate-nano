@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-# Copyright 2022 The HuggingFace Team. All rights reserved.
+# Copyright 2021 The HuggingFace Team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,16 +17,14 @@
 from pathlib import Path
 
 from .config_args import default_config_file, load_config_from_file
-from .config_utils import SubcommandHelpFormatter
+from .config_utils import CONFIG_FILE_LOCATION_HELP, SubcommandHelpFormatter
 
 
 description = "Update an existing config file with the latest defaults while maintaining the old configuration."
 
 
 def update_config(args):
-    """
-    Update an existing config file with the latest defaults while maintaining the old configuration.
-    """
+    """Rewrites the config file, which adds the keys this version has defaults for; returns its path."""
     config_file = args.config_file
     if config_file is None and Path(default_config_file).exists():
         config_file = default_config_file
@@ -46,12 +44,7 @@ def update_command_parser(parser, parents):
     parser.add_argument(
         "--config_file",
         default=None,
-        help=(
-            "The path to the config file to update. Will default to a file named default_config.yaml in the cache "
-            "location, which is the content of the environment `HF_HOME` suffixed with 'accelerate', or if you don't have "
-            "such an environment variable, your cache directory ('~/.cache' or the content of `XDG_CACHE_HOME`) suffixed "
-            "with 'huggingface'."
-        ),
+        help="The path to the config file to update. " + CONFIG_FILE_LOCATION_HELP,
     )
 
     parser.set_defaults(func=update_config_command)

@@ -29,24 +29,22 @@ def main():
     parser = CustomArgumentParser("Accelerate CLI tool", usage="accelerate <command> [<args>]", allow_abbrev=False)
     subparsers = parser.add_subparsers(help="accelerate command helpers")
 
-    # Register commands
-    get_config_parser(subparsers=subparsers)
-    estimate_command_parser(subparsers=subparsers)
-    env_command_parser(subparsers=subparsers)
-    launch_command_parser(subparsers=subparsers)
-    merge_command_parser(subparsers=subparsers)
-    tpu_command_parser(subparsers=subparsers)
-    test_command_parser(subparsers=subparsers)
-    to_fsdp2_command_parser(subparsers=subparsers)
+    for register in (
+        get_config_parser,
+        estimate_command_parser,
+        env_command_parser,
+        launch_command_parser,
+        merge_command_parser,
+        tpu_command_parser,
+        test_command_parser,
+        to_fsdp2_command_parser,
+    ):
+        register(subparsers=subparsers)
 
-    # Let's go
     args = parser.parse_args()
-
     if not hasattr(args, "func"):
         parser.print_help()
-        exit(1)
-
-    # Run
+        raise SystemExit(1)
     args.func(args)
 
 

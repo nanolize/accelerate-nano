@@ -31,7 +31,6 @@ def tpu_command_parser(subparsers=None):
         parser = subparsers.add_parser("tpu-config", description=_description)
     else:
         parser = argparse.ArgumentParser("Accelerate tpu-config command", description=_description)
-    # Core arguments
     config_args = parser.add_argument_group(
         "Config Arguments", "Arguments that can be configured through `accelerate config`."
     )
@@ -88,9 +87,7 @@ def tpu_command_parser(subparsers=None):
 
 
 def tpu_command_launcher(args):
-    defaults = None
-
-    # Get the default from the config file if it exists.
+    # The arguments come before the values of the config file.
     if args.config_file is not None or os.path.isfile(default_config_file):
         defaults = load_config_from_file(args.config_file)
         if not args.command_file and defaults.command_file is not None and not args.command:
@@ -115,18 +112,14 @@ def tpu_command_launcher(args):
         with open(args.command_file) as f:
             args.command = [f.read().splitlines()]
 
-    # To turn list of lists into list of strings
+    # `--command` given several times is a list of lists
     if isinstance(args.command[0], list):
         args.command = [line for cmd in args.command for line in cmd]
-    # Default to the shared folder and install accelerate
     new_cmd = ["cd /usr/share"]
     if args.install_accelerate:
         new_cmd += [f"pip install {args.accelerate_version}"]
-    new_cmd += args.command
-    args.command = "; ".join(new_cmd)
+    args.command = "; ".join(new_cmd + args.command)
 
-    # Then send it to gcloud
-    # Eventually try to use google-api-core to do this instead of subprocess
     cmd = ["gcloud"]
     if args.use_alpha:
         cmd += ["alpha"]
@@ -153,5 +146,4 @@ def tpu_command_launcher(args):
 def main():
     parser = tpu_command_parser()
     args = parser.parse_args()
-
     tpu_command_launcher(args)

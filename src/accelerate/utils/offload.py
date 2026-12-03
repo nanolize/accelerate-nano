@@ -1,16 +1,5 @@
 # Copyright 2022 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file of the repository.
 
 import json
 import os
@@ -22,26 +11,32 @@ import torch
 from safetensors import safe_open
 
 
+def _numpy_dtype(dtype: str) -> str:
+    # NumPy has neither bfloat16 nor the float8 types; their bytes are stored as integers of the same width.
+    if dtype == "bfloat16":
+        return "int16"
+    if dtype.startswith("float8_"):
+        return "int8"
+    return dtype
+
+
 def offload_weight(weight, weight_name, offload_folder, index=None):
-    dtype = None
-    # Check the string instead of the dtype to be compatible with versions of PyTorch that don't have bfloat16.
-    if str(weight.dtype) == "torch.bfloat16":
-        # Need to reinterpret the underlined data as int16 since NumPy does not handle bfloat16s.
-        weight = weight.view(torch.int16)
-        dtype = "bfloat16"
-    elif str(weight.dtype).startswith("torch.float8_"):
-        # NumPy does not handle any FP8 dtype either, so reinterpret the 1-byte data as int8.
-        dtype = str(weight.dtype).split(".")[1]
-        weight = weight.view(torch.int8)
+    # Writes `<offload_folder>/<weight_name>.dat` and records dtype and shape in `index`, when one is given.
+    dtype = str(weight.dtype).removeprefix("torch.")
+    stored_dtype = _numpy_dtype(dtype)
+    if stored_dtype != dtype:
+        weight = weight.view(getattr(torch, stored_dtype))
     array = weight.cpu().numpy()
-    tensor_file = os.path.join(offload_folder, f"{weight_name}.dat")
     if index is not None:
-        if dtype is None:
-            dtype = str(array.dtype)
-        index[weight_name] = {"dtype": dtype, "shape": list(array.shape)}
+        index[weight_name] = {
+            "dtype": dtype if stored_dtype != dtype else str(array.dtype),
+            "shape": list(array.shape),
+        }
     if array.ndim == 0:
         array = array[None]
-    file_array = np.memmap(tensor_file, dtype=array.dtype, mode="w+", shape=array.shape)
+    file_array = np.memmap(
+        os.path.join(offload_folder, f"{weight_name}.dat"), dtype=array.dtype, mode="w+", shape=array.shape
+    )
     file_array[:] = array[:]
     file_array.flush()
     return index
@@ -49,42 +44,27 @@ def offload_weight(weight, weight_name, offload_folder, index=None):
 
 def load_offloaded_weight(weight_file, weight_info):
     shape = tuple(weight_info["shape"])
-    if shape == ():
-        # NumPy memory-mapped arrays can't have 0 dims so it was saved as 1d tensor
-        shape = (1,)
-
     dtype = weight_info["dtype"]
-    if dtype == "bfloat16":
-        # NumPy does not support bfloat16 so this was saved as a int16
-        dtype = "int16"
-    elif dtype.startswith("float8_"):
-        # NumPy does not support any FP8 dtype either, so this was saved as an int8
-        dtype = "int8"
-
-    weight = np.memmap(weight_file, dtype=dtype, shape=shape, mode="r")
-
-    if len(weight_info["shape"]) == 0:
+    # A memory map cannot have 0 dimensions, so scalars are stored with shape (1,).
+    weight = np.memmap(weight_file, dtype=_numpy_dtype(dtype), shape=shape or (1,), mode="r")
+    if not shape:
         weight = weight[0]
     weight = torch.tensor(weight)
-    if weight_info["dtype"] == "bfloat16":
-        weight = weight.view(torch.bfloat16)
-    elif weight_info["dtype"].startswith("float8_"):
-        weight = weight.view(getattr(torch, weight_info["dtype"]))
-
+    if _numpy_dtype(dtype) != dtype:
+        weight = weight.view(getattr(torch, dtype))
     return weight
 
 
 def save_offload_index(index, offload_folder):
-    if index is None or len(index) == 0:
-        # Nothing to save
+    # Merges into the `index.json` that is already in the folder.
+    if not index:
         return
 
     offload_index_file = os.path.join(offload_folder, "index.json")
+    current_index = {}
     if os.path.isfile(offload_index_file):
         with open(offload_index_file, encoding="utf-8") as f:
             current_index = json.load(f)
-    else:
-        current_index = {}
     current_index.update(index)
 
     with open(offload_index_file, "w", encoding="utf-8") as f:
@@ -92,33 +72,14 @@ def save_offload_index(index, offload_folder):
 
 
 def offload_state_dict(save_dir: Union[str, os.PathLike], state_dict: dict[str, torch.Tensor]):
-    """
-    Offload a state dict in a given folder.
-
-    Args:
-        save_dir (`str` or `os.PathLike`):
-            The directory in which to offload the state dict.
-        state_dict (`Dict[str, torch.Tensor]`):
-            The dictionary of tensors to offload.
-    """
     os.makedirs(save_dir, exist_ok=True)
     index = {}
     for name, parameter in state_dict.items():
         index = offload_weight(parameter, name, save_dir, index=index)
-
-    # Update index
     save_offload_index(index, save_dir)
 
 
 class PrefixedDataset(Mapping):
-    """
-    Will access keys in a given dataset by adding a prefix.
-
-    Args:
-        dataset (`Mapping`): Any map with string keys.
-        prefix (`str`): A prefix to add when trying to access any element in the underlying dataset.
-    """
-
     def __init__(self, dataset: Mapping, prefix: str):
         self.dataset = dataset
         self.prefix = prefix
@@ -134,19 +95,8 @@ class PrefixedDataset(Mapping):
 
 
 class OffloadedWeightsLoader(Mapping):
-    """
-    A collection that loads weights stored in a given state dict or memory-mapped on disk.
-
-    Args:
-        state_dict (`Dict[str, torch.Tensor]`, *optional*):
-            A dictionary parameter name to tensor.
-        save_folder (`str` or `os.PathLike`, *optional*):
-            The directory in which the weights are stored (by `offload_state_dict` for instance).
-        index (`Dict`, *optional*):
-            A dictionary from weight name to their information (`dtype`/ `shape` or safetensors filename). Will default
-            to the index saved in `save_folder`.
-    """
-
+    # `index` maps a weight name to its dtype and shape (a `.dat` file in `save_folder`) or to a
+    # `safetensors_file` (with an optional `weight_name` in it); `state_dict` entries take priority.
     def __init__(
         self,
         state_dict: Optional[dict[str, torch.Tensor]] = None,
@@ -163,35 +113,31 @@ class OffloadedWeightsLoader(Mapping):
             with open(os.path.join(save_folder, "index.json")) as f:
                 index = json.load(f)
         self.index = {} if index is None else index
-        self.all_keys = list(self.state_dict.keys())
-        self.all_keys.extend([key for key in self.index if key not in self.state_dict])
+        self.all_keys = list(self.state_dict) + [key for key in self.index if key not in self.state_dict]
         self.device = device
 
     def __getitem__(self, key: str):
-        # State dict gets priority
         if key in self.state_dict:
             return self.state_dict[key]
         weight_info = self.index[key]
-        if weight_info.get("safetensors_file") is not None:
-            device = "cpu" if self.device is None else self.device
-            tensor = None
-            try:
-                with safe_open(weight_info["safetensors_file"], framework="pt", device=device) as f:
-                    tensor = f.get_tensor(weight_info.get("weight_name", key))
-            except TypeError:
-                # if failed to get_tensor on the device, such as bf16 on mps, try to load it on CPU first
-                with safe_open(weight_info["safetensors_file"], framework="pt", device="cpu") as f:
-                    tensor = f.get_tensor(weight_info.get("weight_name", key))
+        if weight_info.get("safetensors_file") is None:
+            return load_offloaded_weight(os.path.join(self.save_folder, f"{key}.dat"), weight_info)
 
-            if "dtype" in weight_info:
-                tensor = tensor.to(getattr(torch, weight_info["dtype"]))
+        device = "cpu" if self.device is None else self.device
+        weight_name = weight_info.get("weight_name", key)
+        try:
+            with safe_open(weight_info["safetensors_file"], framework="pt", device=device) as f:
+                tensor = f.get_tensor(weight_name)
+        except TypeError:
+            # some dtypes cannot be loaded directly on some devices (bf16 on mps): go through the CPU
+            with safe_open(weight_info["safetensors_file"], framework="pt", device="cpu") as f:
+                tensor = f.get_tensor(weight_name)
 
-            if tensor.device != torch.device(device):
-                tensor = tensor.to(device)
-            return tensor
-
-        weight_file = os.path.join(self.save_folder, f"{key}.dat")
-        return load_offloaded_weight(weight_file, weight_info)
+        if "dtype" in weight_info:
+            tensor = tensor.to(getattr(torch, weight_info["dtype"]))
+        if tensor.device != torch.device(device):
+            tensor = tensor.to(device)
+        return tensor
 
     def __iter__(self):
         return iter(self.all_keys)
@@ -201,17 +147,9 @@ class OffloadedWeightsLoader(Mapping):
 
 
 def extract_submodules_state_dict(state_dict: dict[str, torch.Tensor], submodule_names: list[str]):
-    """
-    Extract the sub state-dict corresponding to a list of given submodules.
-
-    Args:
-        state_dict (`Dict[str, torch.Tensor]`): The state dict to extract from.
-        submodule_names (`List[str]`): The list of submodule names we want to extract.
-    """
+    # Matches `name` and `name.*` only, so that "h.1" does not take the weights of "h.10".
     result = {}
     for module_name in submodule_names:
-        # We want to catch module_name parameter (module_name.xxx) or potentially module_name, but not any of the
-        # submodules that could being like module_name (transformers.h.1 and transformers.h.10 for instance)
         result.update(
             {
                 key: param

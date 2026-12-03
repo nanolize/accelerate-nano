@@ -1,22 +1,4 @@
-# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""
-Minimal example of training with FP8 precision using FSDP2 via Accelerate.
-This example demonstrates how to use torchao's Float8LinearConfig with Accelerate's AORecipeKwargs.
-"""
-
+# Copyright 2025 The HuggingFace Inc. team. Licensed under the Apache License, Version 2.0.
 import argparse
 
 import torch
@@ -36,48 +18,36 @@ MODEL_ID = "NousResearch/Hermes-3-Llama-3.1-8B"
 
 def parse_args():
     parser = argparse.ArgumentParser()
-
     parser.add_argument("--sequence-length", type=int, default=8192, help="Sequence length for the dataset")
     parser.add_argument("--num-steps", type=int, default=1000, help="Number of steps to train for")
-    parser.add_argument("--precision", type=str, default="fp8", choices=["fp8", "bf16"], help="Precision to train in")
-    parser.add_argument("--log-with", type=str, default="wandb", help="Log with wandb or tensorboard")
-
+    parser.add_argument("--precision", default="fp8", choices=["fp8", "bf16"], help="Precision to train in")
+    parser.add_argument("--log-with", default="wandb", help="Log with wandb or tensorboard")
     return parser.parse_args()
 
 
 def main():
-    """
-    Main function to train the model.
-    """
     set_seed(42)
-
     args = parse_args()
 
     fsdp2_plugin = FullyShardedDataParallelPlugin(
         fsdp_version=2,
-        cpu_ram_efficient_loading=False,  # CPU RAM efficient loading CANNOT work with fp8 torchao
+        # RAM efficient loading does not work with torchao fp8.
+        cpu_ram_efficient_loading=False,
         auto_wrap_policy="transformer_based_wrap",
         transformer_cls_names_to_wrap=["LlamaDecoderLayer"],
     )
     fsdp2_plugin.set_mixed_precision(args.precision)
 
-    dynamo_plugin = TorchDynamoPlugin(
-        backend="inductor",
-        use_regional_compilation=True,  # We use regional compilation to compile the model way faster
-    )
-
-    fp8_config = Float8LinearConfig(
-        enable_fsdp_float8_all_gather=True,  # extra saving by gathering parameters in fp8 and upcasting after
-    )
-
-    kwargs = []
+    kwargs_handlers = []
     if args.precision == "fp8":
-        kwargs = [AORecipeKwargs(config=fp8_config)]
+        # Parameters are gathered in fp8 and upcast afterwards, which saves communication.
+        kwargs_handlers = [AORecipeKwargs(config=Float8LinearConfig(enable_fsdp_float8_all_gather=True))]
 
     accelerator = Accelerator(
         fsdp_plugin=fsdp2_plugin,
-        dynamo_plugin=dynamo_plugin,
-        kwargs_handlers=kwargs,
+        # Regional compilation compiles the repeated blocks once, which is much faster.
+        dynamo_plugin=TorchDynamoPlugin(backend="inductor", use_regional_compilation=True),
+        kwargs_handlers=kwargs_handlers,
         log_with=args.log_with,
     )
     accelerator.init_trackers(
@@ -89,7 +59,6 @@ def main():
         AutoConfig.from_pretrained(MODEL_ID, use_cache=False),
         torch_dtype=torch.bfloat16,
     )
-
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -111,9 +80,7 @@ def main():
         if step >= total_num_steps:
             break
 
-        outputs = model(**batch)
-        loss = outputs.loss
-
+        loss = model(**batch).loss
         accelerator.backward(loss)
         optimizer.step()
         optimizer.zero_grad()

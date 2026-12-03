@@ -1,116 +1,60 @@
-# Copyright 2024 The HuggingFace Inc. team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+import sys
+from pathlib import Path
+
 import torch
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import DelayedScaling, Format
+
+from accelerate import Accelerator
+from accelerate.utils import TERecipeKwargs, set_seed
+from accelerate.utils.transformer_engine import convert_model
 
 
-def get_dataloaders(model_name: str, batch_size: int = 16):
-    from datasets import load_dataset
-    from torch.utils.data import DataLoader
-    from transformers import AutoTokenizer
+sys.path.append(str(Path(__file__).resolve().parent.parent))
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    datasets = load_dataset("nyu-mll/glue", "mrpc")
-
-    def tokenize_function(examples):
-        # max_length=None => use the model max length (it's actually the default)
-        outputs = tokenizer(examples["sentence1"], examples["sentence2"], truncation=True, max_length=None)
-        return outputs
-
-    # Apply the method we just defined to all the examples in all the splits of the dataset
-    # starting with the main process first:
-    tokenized_datasets = datasets.map(
-        tokenize_function,
-        batched=True,
-        remove_columns=["idx", "sentence1", "sentence2"],
-    )
-
-    # We also rename the 'label' column to 'labels' which is the expected name for labels by the models of the
-    # transformers library
-    tokenized_datasets = tokenized_datasets.rename_column("label", "labels")
-
-    def collate_fn(examples):
-        return tokenizer.pad(
-            examples,
-            padding="longest",
-            pad_to_multiple_of=16,  # Specific for FP8
-            return_tensors="pt",
-        )
-
-    # Instantiate dataloaders.
-    train_dataloader = DataLoader(
-        tokenized_datasets["train"], shuffle=True, collate_fn=collate_fn, batch_size=batch_size, drop_last=True
-    )
-    eval_dataloader = DataLoader(
-        tokenized_datasets["validation"],
-        shuffle=False,
-        collate_fn=collate_fn,
-        batch_size=16,
-        drop_last=True,
-    )
-
-    return train_dataloader, eval_dataloader
+from fp8_common import *  # noqa: E402, F403
+from fp8_common import MODEL_NAME, get_named_parameters, get_training_utilities, train_and_evaluate  # noqa: E402
 
 
-def get_training_utilities(model_name: str, batch_size: int = 16, accelerator=None):
-    """
-    Returns a tuple of:
-        - Model
-        - Optimizer
-        - Train dataloader (prepared)
-        - Eval dataloader (prepared)
-        - LR Scheduler
-    Suitable for training on the MRPC dataset
-    """
-    from torch.optim import AdamW
-    from transformers import AutoModelForSequenceClassification, get_linear_schedule_with_warmup
-
-    from accelerate import Accelerator
-
-    if accelerator is None:
-        accelerator = Accelerator()
-    model = AutoModelForSequenceClassification.from_pretrained(model_name)
-    train_dataloader, eval_dataloader = get_dataloaders(model_name, batch_size)
-    optimizer = AdamW(model.parameters(), lr=0.0001)
-    lr_scheduler = get_linear_schedule_with_warmup(
-        optimizer=optimizer,
-        num_warmup_steps=100,
-        num_training_steps=len(train_dataloader) * 2,
-    )
-    train_dataloader, eval_dataloader = accelerator.prepare(train_dataloader, eval_dataloader)
-    return model, optimizer, train_dataloader, eval_dataloader, lr_scheduler
+FP8_RECIPE = {"amax_history_len": 32, "amax_compute_algo": "max"}
 
 
-def get_named_parameters(model):
-    """
-    Same thing as `Accelerator.get_named_parameters` Returns a list of the named parameters of the model (extracted
-    from parallel)
-    """
-    from accelerate.utils import extract_model_from_parallel
-
-    model = extract_model_from_parallel(model)
-    return {n: p for n, p in model.named_parameters()}
+def recipe_handlers():
+    return [TERecipeKwargs(fp8_format="HYBRID", **FP8_RECIPE)]
 
 
-def evaluate_model(model, dataloader, metric, accelerator=None):
-    "Turns model to .eval(), runs dataloader, calculates metric, then turns eval back on"
-    model.eval()
-    for step, batch in enumerate(dataloader):
-        with torch.no_grad():
-            outputs = model(**batch)
-        predictions = outputs.logits.argmax(dim=-1)
-        references = batch["labels"]
-        if accelerator is not None and accelerator.num_processes > 1:
-            predictions, references = accelerator.gather_for_metrics((predictions, references))
-        metric.add_batch(predictions=predictions, references=references)
-    return metric.compute()
+def convert_to_te(model, optimizer):
+    "Swaps in Transformer Engine layers, points `optimizer` at their parameters and returns the baseline FP8 recipe."
+    old = get_named_parameters(model)
+    with torch.no_grad():
+        convert_model(model)
+    new = get_named_parameters(model)
+    replacements = {param: new[name] for name, param in old.items()}
+    for group in optimizer.param_groups:
+        group["params"] = [replacements[param] for param in group["params"]]
+    return DelayedScaling(fp8_format=Format.HYBRID, **FP8_RECIPE)
+
+
+def fp8_forward(model, batch, fp8_recipe):
+    with te.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            return model(**batch)
+
+
+def train_distributed_baseline(wrap):
+    "`wrap(model, accelerator)` returns the distributed version of the converted model."
+    set_seed(42)
+    model, optimizer, train_dataloader, eval_dataloader, lr_scheduler = get_training_utilities(MODEL_NAME)
+    accelerator = Accelerator()
+    device = accelerator.device
+    model.to(device)
+    fp8_recipe = convert_to_te(model, optimizer)
+    model = wrap(model, accelerator)
+
+    def step(batch):
+        fp8_forward(model, batch.to(device), fp8_recipe).loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        lr_scheduler.step()
+
+    return train_and_evaluate(model, train_dataloader, eval_dataloader, step, accelerator, epochs=2)

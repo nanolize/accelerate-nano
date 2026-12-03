@@ -1,34 +1,20 @@
 # Copyright 2024 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file of the repository.
 
 import argparse
 
 
 class _StoreAction(argparse.Action):
-    """
-    Custom action that allows for `-` or `_` to be passed in for an argument.
-    """
-
+    # Accepts `--some-option` as well as `--some_option` and records in `namespace.nondefault` the
+    # destinations that were given on the command line.
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        new_option_strings = []
+        option_strings = []
         for option_string in self.option_strings:
-            new_option_strings.append(option_string)
+            option_strings.append(option_string)
             if "_" in option_string[2:]:
-                # Add `-` version to the option string
-                new_option_strings.append(option_string.replace("_", "-"))
-        self.option_strings = new_option_strings
+                option_strings.append(option_string.replace("_", "-"))
+        self.option_strings = option_strings
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
@@ -38,10 +24,6 @@ class _StoreAction(argparse.Action):
 
 
 class _StoreConstAction(_StoreAction):
-    """
-    Same as `argparse._StoreConstAction` but uses the custom `_StoreAction`.
-    """
-
     def __init__(self, option_strings, dest, const, default=None, required=False, help=None):
         super().__init__(
             option_strings=option_strings,
@@ -58,63 +40,31 @@ class _StoreConstAction(_StoreAction):
 
 
 class _StoreTrueAction(_StoreConstAction):
-    """
-    Same as `argparse._StoreTrueAction` but uses the custom `_StoreConstAction`.
-    """
-
-    def __init__(
-        self,
-        option_strings,
-        dest,
-        default=None,
-        required=False,
-        help=None,
-    ):
-        super().__init__(
-            option_strings=option_strings, dest=dest, const=True, default=default, required=required, help=help
-        )
+    def __init__(self, option_strings, dest, default=None, required=False, help=None):
+        super().__init__(option_strings, dest, True, default, required, help)
 
 
 class CustomArgumentGroup(argparse._ArgumentGroup):
-    """
-    Custom argument group that allows for the use of `-` or `_` in arguments passed and overrides the help for each
-    when applicable.
-    """
-
     def _add_action(self, action):
+        # Replaces the stock store actions that argparse built by the ones above.
         args = vars(action)
+        common = (args["option_strings"], args["dest"])
+        rest = (args["default"], args["required"], args["help"])
         if isinstance(action, argparse._StoreTrueAction):
-            action = _StoreTrueAction(
-                args["option_strings"], args["dest"], args["default"], args["required"], args["help"]
-            )
+            action = _StoreTrueAction(*common, *rest)
         elif isinstance(action, argparse._StoreConstAction):
-            action = _StoreConstAction(
-                args["option_strings"],
-                args["dest"],
-                args["const"],
-                args["default"],
-                args["required"],
-                args["help"],
-            )
+            action = _StoreConstAction(*common, args["const"], *rest)
         elif isinstance(action, argparse._StoreAction):
             action = _StoreAction(**args)
-        action = super()._add_action(action)
-        return action
+        return super()._add_action(action)
 
 
 class CustomArgumentParser(argparse.ArgumentParser):
-    """
-    Custom argument parser that allows for the use of `-` or `_` in arguments passed and overrides the help for each
-    when applicable.
-    """
-
     def add_argument(self, *args, **kwargs):
-        if "action" in kwargs:
-            # Translate action -> class
-            if kwargs["action"] == "store_true":
-                kwargs["action"] = _StoreTrueAction
-        else:
+        if "action" not in kwargs:
             kwargs["action"] = _StoreAction
+        elif kwargs["action"] == "store_true":
+            kwargs["action"] = _StoreTrueAction
         super().add_argument(*args, **kwargs)
 
     def add_argument_group(self, *args, **kwargs):

@@ -1,18 +1,6 @@
 #!/usr/bin/env python
-
 # Copyright 2021 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file of the repository.
 
 import argparse
 
@@ -43,22 +31,18 @@ def test_command_parser(subparsers=None):
 
 def test_command(args):
     script_name = path_in_accelerate_package("test_utils", "scripts", "test_script.py")
-
     if args.config_file is None:
         test_args = [script_name]
     else:
         test_args = f"--config_file={args.config_file} {script_name}".split()
 
-    cmd = ["accelerate-launch"] + test_args
-    result = execute_subprocess_async(cmd)
+    result = execute_subprocess_async(["accelerate-launch"] + test_args)
     if result.returncode == 0:
         print("Test is a success! You are ready for your distributed training!")
 
 
 def main():
-    parser = test_command_parser()
-    args = parser.parse_args()
-    test_command(args)
+    test_command(test_command_parser().parse_args())
 
 
 if __name__ == "__main__":

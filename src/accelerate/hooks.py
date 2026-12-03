@@ -1,17 +1,3 @@
-# Copyright 2022 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import functools
 from collections.abc import Mapping
 from typing import Optional, Union
@@ -34,11 +20,7 @@ from .utils.other import recursive_getattr
 
 
 def _compiler_disable(fn):
-    """
-    Lazy version of `torch.compiler.disable` that avoids importing `torch._dynamo` at decoration time.
-    `torch.compiler.disable` eagerly imports `torch._dynamo` which adds ~4s to import time.
-    """
-
+    # `torch.compiler.disable` imports `torch._dynamo` (seconds), so it is applied at the first call only.
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if not hasattr(wrapper, "_compiled_fn"):
@@ -49,68 +31,24 @@ def _compiler_disable(fn):
 
 
 class ModelHook:
-    """
-    A hook that contains callbacks to be executed just before and after the forward method of a model. The difference
-    with PyTorch existing hooks is that they get passed along the kwargs.
-
-    Class attribute:
-    - **no_grad** (`bool`, *optional*, defaults to `False`) -- Whether or not to execute the actual forward pass under
-      the `torch.no_grad()` context manager.
-    """
+    """Callbacks around a module's forward; `no_grad = True` runs the forward under `torch.no_grad()`."""
 
     no_grad = False
 
     def init_hook(self, module):
-        """
-        To be executed when the hook is attached to the module.
-
-        Args:
-            module (`torch.nn.Module`): The module attached to this hook.
-        """
         return module
 
     def pre_forward(self, module, *args, **kwargs):
-        """
-        To be executed just before the forward method of the model.
-
-        Args:
-            module (`torch.nn.Module`): The module whose forward pass will be executed just after this event.
-            args (`Tuple[Any]`): The positional arguments passed to the module.
-            kwargs (`Dict[Str, Any]`): The keyword arguments passed to the module.
-
-        Returns:
-            `Tuple[Tuple[Any], Dict[Str, Any]]`: A tuple with the treated `args` and `kwargs`.
-        """
         return args, kwargs
 
     def post_forward(self, module, output):
-        """
-        To be executed just after the forward method of the model.
-
-        Args:
-            module (`torch.nn.Module`): The module whose forward pass been executed just before this event.
-            output (`Any`): The output of the module.
-
-        Returns:
-            `Any`: The processed `output`.
-        """
         return output
 
     def detach_hook(self, module):
-        """
-        To be executed when the hook is detached from a module.
-
-        Args:
-            module (`torch.nn.Module`): The module detached from this hook.
-        """
         return module
 
 
 class SequentialHook(ModelHook):
-    """
-    A hook that can contain several hooks and iterates through them at each event.
-    """
-
     def __init__(self, *hooks):
         self.hooks = hooks
 
@@ -137,122 +75,62 @@ class SequentialHook(ModelHook):
         return module
 
 
+def _hooked_forward(module, *args, **kwargs):
+    hook = module._hf_hook
+    args, kwargs = hook.pre_forward(module, *args, **kwargs)
+    if hook.no_grad:
+        with torch.no_grad():
+            output = module._old_forward(*args, **kwargs)
+    else:
+        output = module._old_forward(*args, **kwargs)
+    return hook.post_forward(module, output)
+
+
+def _forward_owner(module):
+    # A forward set on a GraphModuleImpl instance would freeze it against later changes of the graph.
+    return type(module) if "GraphModuleImpl" in str(type(module)) else module
+
+
 def add_hook_to_module(module: nn.Module, hook: ModelHook, append: bool = False):
-    """
-    Adds a hook to a given module. This will rewrite the `forward` method of the module to include the hook, to remove
-    this behavior and restore the original `forward` method, use `remove_hook_from_module`.
-
-    <Tip warning={true}>
-
-    If the module already contains a hook, this will replace it with the new hook passed by default. To chain two hooks
-    together, pass `append=True`, so it chains the current and new hook into an instance of the `SequentialHook` class.
-
-    </Tip>
-
-    Args:
-        module (`torch.nn.Module`):
-            The module to attach a hook to.
-        hook (`ModelHook`):
-            The hook to attach.
-        append (`bool`, *optional*, defaults to `False`):
-            Whether the hook should be chained with an existing one (if module already contains a hook) or not.
-
-    Returns:
-        `torch.nn.Module`: The same module, with the hook attached (the module is modified in place, so the result can
-        be discarded).
-    """
-    if append and (getattr(module, "_hf_hook", None) is not None):
+    """Replaces the module's hook, or chains the new one after it with `append=True`."""
+    if append and getattr(module, "_hf_hook", None) is not None:
         old_hook = module._hf_hook
         remove_hook_from_module(module)
         hook = SequentialHook(old_hook, hook)
 
-    if hasattr(module, "_hf_hook") and hasattr(module, "_old_forward"):
-        # If we already put some hook on this module, we replace it with the new one.
-        old_forward = module._old_forward
-    else:
-        old_forward = module.forward
-        module._old_forward = old_forward
-
+    if not (hasattr(module, "_hf_hook") and hasattr(module, "_old_forward")):
+        module._old_forward = module.forward
+    old_forward = module._old_forward
     module = hook.init_hook(module)
     module._hf_hook = hook
-
-    def new_forward(module, *args, **kwargs):
-        args, kwargs = module._hf_hook.pre_forward(module, *args, **kwargs)
-        if module._hf_hook.no_grad:
-            with torch.no_grad():
-                output = module._old_forward(*args, **kwargs)
-        else:
-            output = module._old_forward(*args, **kwargs)
-        return module._hf_hook.post_forward(module, output)
-
-    # Overriding a GraphModuleImpl forward freezes the forward call and later modifications on the graph will fail.
-    # Reference: https://pytorch.slack.com/archives/C3PDTEV8E/p1705929610405409
-    if "GraphModuleImpl" in str(type(module)):
-        module.__class__.forward = functools.update_wrapper(functools.partial(new_forward, module), old_forward)
-    else:
-        module.forward = functools.update_wrapper(functools.partial(new_forward, module), old_forward)
-
+    _forward_owner(module).forward = functools.update_wrapper(functools.partial(_hooked_forward, module), old_forward)
     return module
 
 
 def remove_hook_from_module(module: nn.Module, recurse=False):
-    """
-    Removes any hook attached to a module via `add_hook_to_module`.
-
-    Args:
-        module (`torch.nn.Module`): The module to attach a hook to.
-        recurse (`bool`, **optional**): Whether to remove the hooks recursively
-
-    Returns:
-        `torch.nn.Module`: The same module, with the hook detached (the module is modified in place, so the result can
-        be discarded).
-    """
-
     if hasattr(module, "_hf_hook"):
         module._hf_hook.detach_hook(module)
-        delattr(module, "_hf_hook")
-
+        del module._hf_hook
     if hasattr(module, "_old_forward"):
-        # Overriding a GraphModuleImpl forward freezes the forward call and later modifications on the graph will fail.
-        # Reference: https://pytorch.slack.com/archives/C3PDTEV8E/p1705929610405409
-        if "GraphModuleImpl" in str(type(module)):
-            module.__class__.forward = module._old_forward
-        else:
-            module.forward = module._old_forward
-        delattr(module, "_old_forward")
-
-    # Remove accelerate added warning hooks from dispatch_model
-    added_attributes = [
-        name for name, value in module.__dict__.items() if getattr(value, "_accelerate_added_attribute", False)
-    ]
-    for attr in added_attributes:
-        module.__dict__.pop(attr, None)
-
+        _forward_owner(module).forward = module._old_forward
+        del module._old_forward
+    # The warning wrappers `dispatch_model` puts on `to`, `cuda`, ...
+    for name in [k for k, v in module.__dict__.items() if getattr(v, "_accelerate_added_attribute", False)]:
+        module.__dict__.pop(name, None)
     if recurse:
         for child in module.children():
             remove_hook_from_module(child, recurse)
-
     return module
+
+
+def remove_hook_from_submodules(module: nn.Module):
+    remove_hook_from_module(module, recurse=True)
 
 
 class AlignDevicesHook(ModelHook):
     """
-    A generic `ModelHook` that ensures inputs and model weights are on the same device for the forward pass of the
-    associated module, potentially offloading the weights after the forward pass.
-
-    Args:
-        execution_device (`torch.device`, *optional*):
-            The device on which inputs and model weights should be placed before the forward pass.
-        offload (`bool`, *optional*, defaults to `False`):
-            Whether or not the weights should be offloaded after the forward pass.
-        io_same_device (`bool`, *optional*, defaults to `False`):
-            Whether or not the output should be placed on the same device as the input was.
-        weights_map (`Mapping[str, torch.Tensor]`, *optional*):
-            When the model weights are offloaded, a (potentially lazy) map from param names to the tensor values.
-        offload_buffers (`bool`, *optional*, defaults to `False`):
-            Whether or not to include the associated module's buffers when offloading.
-        place_submodules (`bool`, *optional*, defaults to `False`):
-            Whether to place the submodules on `execution_device` during the `init_hook` event.
+    With `offload`, weights stay on the meta device and are loaded from `weights_map` for each forward.
+    `tied_params_map` maps a data pointer to that tensor's copy on each device, so tied weights load once.
     """
 
     def __init__(
@@ -273,15 +151,8 @@ class AlignDevicesHook(ModelHook):
         self.offload_buffers = offload_buffers
         self.place_submodules = place_submodules
         self.skip_keys = skip_keys
-
-        # Will contain the input device when `io_same_device=True`.
         self.input_device = None
-        self.param_original_devices = {}
-        self.buffer_original_devices = {}
         self.tied_params_names = set()
-
-        # The hook pre_forward/post_forward need to have knowledge of this dictionary, as with offloading we want to avoid duplicating memory
-        # for tied weights already loaded on the target execution device.
         self.tied_params_map = tied_params_map
 
     def __repr__(self):
@@ -291,122 +162,92 @@ class AlignDevicesHook(ModelHook):
             f"place_submodules={self.place_submodules}, skip_keys={repr(self.skip_keys)})"
         )
 
+    def _offloaded_names(self, module):
+        return [
+            name
+            for name, _ in named_module_tensors(
+                module, include_buffers=self.offload_buffers, recurse=self.place_submodules, remove_non_persistent=True
+            )
+        ]
+
+    def _place(self, module, names):
+        for name in names:
+            set_module_tensor_to_device(module, name, self.execution_device, tied_params_map=self.tied_params_map)
+
     def init_hook(self, module):
-        # In case the AlignDevicesHook is on meta device, ignore tied weights as data_ptr() is then always zero.
+        # data_ptr() is always zero on the meta device, so tied weights cannot be tracked there.
         if self.execution_device == "meta" or self.execution_device == torch.device("meta"):
             self.tied_params_map = None
 
-        if not self.offload and self.execution_device is not None:
-            for name, _ in named_module_tensors(module, recurse=self.place_submodules):
-                set_module_tensor_to_device(module, name, self.execution_device, tied_params_map=self.tied_params_map)
-        elif self.offload:
-            self.original_devices = {
-                name: param.device for name, param in named_module_tensors(module, recurse=self.place_submodules)
+        if not self.offload:
+            if self.execution_device is not None:
+                self._place(module, [n for n, _ in named_module_tensors(module, recurse=self.place_submodules)])
+            return module
+
+        self.original_devices = {
+            name: param.device for name, param in named_module_tensors(module, recurse=self.place_submodules)
+        }
+        if self.weights_map is None:
+            self.weights_map = {
+                name: param.to("cpu")
+                for name, param in named_module_tensors(
+                    module, include_buffers=self.offload_buffers, recurse=self.place_submodules
+                )
             }
-            if self.weights_map is None:
-                self.weights_map = {
-                    name: param.to("cpu")
-                    for name, param in named_module_tensors(
-                        module, include_buffers=self.offload_buffers, recurse=self.place_submodules
-                    )
-                }
-            for name, _ in named_module_tensors(
-                module, include_buffers=self.offload_buffers, recurse=self.place_submodules, remove_non_persistent=True
-            ):
-                # When using disk offloading, we can not rely on `weights_map[name].data_ptr()` as the reference pointer,
-                # as we have no guarantee that safetensors' `file.get_tensor()` will always give the same pointer.
-                # As we have no reliable way to track the shared data pointer of tied weights in this case, we use tied_params_names: List[str]
-                # to add on the fly pointers to `tied_params_map` in the pre_forward call.
-                if (
-                    self.tied_params_map is not None
-                    and recursive_getattr(module, name).data_ptr() in self.tied_params_map
-                ):
-                    self.tied_params_names.add(name)
-
-                set_module_tensor_to_device(module, name, "meta")
-
-            if not self.offload_buffers and self.execution_device is not None:
-                for name, _ in module.named_buffers(recurse=self.place_submodules):
-                    set_module_tensor_to_device(
-                        module, name, self.execution_device, tied_params_map=self.tied_params_map
-                    )
-            elif self.offload_buffers and self.execution_device is not None:
-                for name in get_non_persistent_buffers(module, recurse=self.place_submodules):
-                    set_module_tensor_to_device(
-                        module, name, self.execution_device, tied_params_map=self.tied_params_map
-                    )
-
+        for name in self._offloaded_names(module):
+            # A disk-offloaded weight has no stable pointer, so tied weights are remembered by name and their
+            # pointers are added to `tied_params_map` when they are loaded.
+            if self.tied_params_map is not None and recursive_getattr(module, name).data_ptr() in self.tied_params_map:
+                self.tied_params_names.add(name)
+            set_module_tensor_to_device(module, name, "meta")
+        if self.execution_device is not None:
+            if self.offload_buffers:
+                self._place(module, get_non_persistent_buffers(module, recurse=self.place_submodules))
+            else:
+                self._place(module, [n for n, _ in module.named_buffers(recurse=self.place_submodules)])
         return module
 
     def _maybe_get_fp16_statistics(self, name, value):
-        # Some quantized weights keep scale statistics as separate state-dict entries rather than
-        # parameters or buffers. When materializing an int8 weight from `weights_map`, pass those
-        # statistics along so the restored parameter does not keep stale meta-device attributes.
+        # bitsandbytes int8 weights keep their scale statistics as a separate `SCB` entry of the state dict.
         if value is None or value.dtype != torch.int8 or "weight" not in name:
             return None
-
         statistics_name = name.replace("weight", "SCB")
-        if statistics_name in self.weights_map:
-            return self.weights_map[statistics_name]
-
-        return None
+        return self.weights_map[statistics_name] if statistics_name in self.weights_map else None
 
     @_compiler_disable
     def _onload_weights(self, module):
         self.tied_pointers_to_remove = set()
-        execution_device = normalize_device(self.execution_device)
-
-        for name, _ in named_module_tensors(
-            module,
-            include_buffers=self.offload_buffers,
-            recurse=self.place_submodules,
-            remove_non_persistent=True,
-        ):
+        device = normalize_device(self.execution_device)
+        tied = self.tied_params_map
+        for name in self._offloaded_names(module):
             value = self.weights_map[name]
-            fp16_statistics = self._maybe_get_fp16_statistics(name, value)
-
-            # In case we are using offloading with tied weights, we need to keep track of the offloaded weights
-            # that are loaded on device at this point, as we will need to remove them as well from the dictionary
-            # self.tied_params_map in order to allow to free memory.
-            if name in self.tied_params_names and value.data_ptr() not in self.tied_params_map:
-                self.tied_params_map[value.data_ptr()] = {}
-
+            if name in self.tied_params_names and value.data_ptr() not in tied:
+                tied[value.data_ptr()] = {}
+            # Copies this forward loads are removed from the map afterwards, so that their memory can be freed.
             if (
                 value is not None
-                and self.tied_params_map is not None
-                and value.data_ptr() in self.tied_params_map
-                and execution_device not in self.tied_params_map[value.data_ptr()]
+                and tied is not None
+                and value.data_ptr() in tied
+                and device not in tied[value.data_ptr()]
             ):
-                self.tied_pointers_to_remove.add((value.data_ptr(), execution_device))
-
+                self.tied_pointers_to_remove.add((value.data_ptr(), device))
             set_module_tensor_to_device(
                 module,
                 name,
-                execution_device,
+                device,
                 value=value,
-                fp16_statistics=fp16_statistics,
-                tied_params_map=self.tied_params_map,
+                fp16_statistics=self._maybe_get_fp16_statistics(name, value),
+                tied_params_map=tied,
             )
 
     @_compiler_disable
     def _offload_weights(self, module):
-        for name, _ in named_module_tensors(
-            module,
-            include_buffers=self.offload_buffers,
-            recurse=self.place_submodules,
-            remove_non_persistent=True,
-        ):
+        for name in self._offloaded_names(module):
             set_module_tensor_to_device(module, name, "meta")
             if type(module).__name__ == "Linear8bitLt":
-                module.state.CB = None
-                module.state.SCB = None
-                module.state.CxB = None
-
-        # We may have loaded tied weights into self.tied_params_map (avoiding to load them several times in e.g. submodules): remove them from
-        # this dictionary to allow the garbage collector to do its job.
-        for value_pointer, device in self.tied_pointers_to_remove:
-            if device in self.tied_params_map[value_pointer]:
-                del self.tied_params_map[value_pointer][device]
+                module.state.CB = module.state.SCB = module.state.CxB = None
+        for pointer, device in self.tied_pointers_to_remove:
+            self.tied_params_map[pointer].pop(device, None)
         self.tied_pointers_to_remove = set()
 
     def pre_forward(self, module, *args, **kwargs):
@@ -414,7 +255,6 @@ class AlignDevicesHook(ModelHook):
             self.input_device = find_device([args, kwargs])
         if self.offload:
             self._onload_weights(module)
-
         return send_to_device(args, self.execution_device), send_to_device(
             kwargs, self.execution_device, skip_keys=self.skip_keys
         )
@@ -424,7 +264,6 @@ class AlignDevicesHook(ModelHook):
             self._offload_weights(module)
         if self.io_same_device and self.input_device is not None:
             output = send_to_device(output, self.input_device, skip_keys=self.skip_keys)
-
         return output
 
     def detach_hook(self, module):
@@ -437,44 +276,20 @@ class AlignDevicesHook(ModelHook):
         return module
 
 
-def attach_execution_device_hook(
-    module: torch.nn.Module,
-    execution_device: Union[int, str, torch.device],
-    skip_keys: Optional[Union[str, list[str]]] = None,
-    preload_module_classes: Optional[list[str]] = None,
-    tied_params_map: Optional[dict[int, dict[torch.device, torch.Tensor]]] = None,
-):
-    """
-    Recursively attaches `AlignDevicesHook` to all submodules of a given model to make sure they have the right
-    execution device
+def _child_name(module_name, child_name):
+    return f"{module_name}.{child_name}" if module_name else child_name
 
-    Args:
-        module (`torch.nn.Module`):
-            The module where we want to attach the hooks.
-        execution_device (`int`, `str` or `torch.device`):
-            The device on which inputs and model weights should be placed before the forward pass.
-        skip_keys (`str` or `List[str]`, *optional*):
-            A list of keys to ignore when moving inputs or outputs between devices.
-        preload_module_classes (`List[str]`, *optional*):
-            A list of classes whose instances should load all their weights (even in the submodules) at the beginning
-            of the forward. This should only be used for classes that have submodules which are registered but not
-            called directly during the forward, for instance if a `dense` linear layer is registered, but at forward,
-            `dense.weight` and `dense.bias` are used in some operations instead of calling `dense` directly.
-        tied_params_map (Optional[Dict[int, Dict[torch.device, torch.Tensor]]], *optional*, defaults to `None`):
-            A map of data pointers to dictionaries of devices to already dispatched tied weights. For a given execution
-            device, this parameter is useful to reuse the first available pointer of a shared weight for all others,
-            instead of duplicating memory.
-    """
+
+def attach_execution_device_hook(
+    module, execution_device, skip_keys=None, preload_module_classes=None, tied_params_map=None
+):
+    """Gives every submodule that has weights and no hook yet a hook sending its inputs to `execution_device`."""
     if not hasattr(module, "_hf_hook") and len(module.state_dict()) > 0:
         add_hook_to_module(
-            module,
-            AlignDevicesHook(execution_device, skip_keys=skip_keys, tied_params_map=tied_params_map),
+            module, AlignDevicesHook(execution_device, skip_keys=skip_keys, tied_params_map=tied_params_map)
         )
-
-    # Break the recursion if we get to a preload module.
-    if preload_module_classes is not None and module.__class__.__name__ in preload_module_classes:
+    if preload_module_classes is not None and type(module).__name__ in preload_module_classes:
         return
-
     for child in module.children():
         attach_execution_device_hook(
             child,
@@ -496,238 +311,103 @@ def attach_align_device_hook(
     preload_module_classes: Optional[list[str]] = None,
     tied_params_map: Optional[dict[int, dict[torch.device, torch.Tensor]]] = None,
 ):
-    """
-    Recursively attaches `AlignDevicesHook` to all submodules of a given model that have direct parameters and/or
-    buffers.
-
-    Args:
-        module (`torch.nn.Module`):
-            The module where we want to attach the hooks.
-        execution_device (`torch.device`, *optional*):
-            The device on which inputs and model weights should be placed before the forward pass.
-        offload (`bool`, *optional*, defaults to `False`):
-            Whether or not the weights should be offloaded after the forward pass.
-        weights_map (`Mapping[str, torch.Tensor]`, *optional*):
-            When the model weights are offloaded, a (potentially lazy) map from param names to the tensor values.
-        offload_buffers (`bool`, *optional*, defaults to `False`):
-            Whether or not to include the associated module's buffers when offloading.
-        module_name (`str`, *optional*, defaults to `""`):
-            The name of the module.
-        skip_keys (`str` or `List[str]`, *optional*):
-            A list of keys to ignore when moving inputs or outputs between devices.
-        preload_module_classes (`List[str]`, *optional*):
-            A list of classes whose instances should load all their weights (even in the submodules) at the beginning
-            of the forward. This should only be used for classes that have submodules which are registered but not
-            called directly during the forward, for instance if a `dense` linear layer is registered, but at forward,
-            `dense.weight` and `dense.bias` are used in some operations instead of calling `dense` directly.
-        tied_params_map (Optional[Dict[int, Dict[torch.device, torch.Tensor]]], *optional*, defaults to `None`):
-            A map of data pointers to dictionaries of devices to already dispatched tied weights. For a given execution
-            device, this parameter is useful to reuse the first available pointer of a shared weight for all others,
-            instead of duplicating memory.
-    """
-    # Attach the hook on this module if it has any direct tensor.
-    directs = named_module_tensors(module)
-    full_offload = (
-        offload and preload_module_classes is not None and module.__class__.__name__ in preload_module_classes
-    )
-
-    if len(list(directs)) > 0 or full_offload:
-        if weights_map is not None:
-            prefix = f"{module_name}." if len(module_name) > 0 else ""
-            prefixed_weights_map = PrefixedDataset(weights_map, prefix)
-        else:
-            prefixed_weights_map = None
+    """A module whose class is in `preload_module_classes` is offloaded as a whole, with its submodules."""
+    full_offload = offload and preload_module_classes is not None and type(module).__name__ in preload_module_classes
+    if full_offload or any(True for _ in named_module_tensors(module)):
         hook = AlignDevicesHook(
             execution_device=execution_device,
             offload=offload,
-            weights_map=prefixed_weights_map,
+            weights_map=None if weights_map is None else PrefixedDataset(weights_map, _child_name(module_name, "")),
             offload_buffers=offload_buffers,
             place_submodules=full_offload,
             skip_keys=skip_keys,
             tied_params_map=tied_params_map,
         )
         add_hook_to_module(module, hook, append=True)
-
-    # We stop the recursion in case we hit the full offload.
     if full_offload:
         return
-
-    # Recurse on all children of the module.
     for child_name, child in module.named_children():
-        child_name = f"{module_name}.{child_name}" if len(module_name) > 0 else child_name
         attach_align_device_hook(
             child,
             execution_device=execution_device,
             offload=offload,
             weights_map=weights_map,
             offload_buffers=offload_buffers,
-            module_name=child_name,
+            module_name=_child_name(module_name, child_name),
             preload_module_classes=preload_module_classes,
             skip_keys=skip_keys,
             tied_params_map=tied_params_map,
         )
-
-
-def remove_hook_from_submodules(module: nn.Module):
-    """
-    Recursively removes all hooks attached on the submodules of a given model.
-
-    Args:
-        module (`torch.nn.Module`): The module on which to remove all hooks.
-    """
-    remove_hook_from_module(module)
-    for child in module.children():
-        remove_hook_from_submodules(child)
 
 
 def attach_align_device_hook_on_blocks(
     module: nn.Module,
-    execution_device: Optional[Union[torch.device, dict[str, torch.device]]] = None,
-    offload: Union[bool, dict[str, bool]] = False,
+    execution_device=None,
+    offload=False,
     weights_map: Optional[Mapping] = None,
     offload_buffers: bool = False,
     module_name: str = "",
-    skip_keys: Optional[Union[str, list[str]]] = None,
-    preload_module_classes: Optional[list[str]] = None,
-    tied_params_map: Optional[dict[int, dict[torch.device, torch.Tensor]]] = None,
+    skip_keys=None,
+    preload_module_classes=None,
+    tied_params_map=None,
 ):
-    """
-    Attaches `AlignDevicesHook` to all blocks of a given model as needed.
-
-    Args:
-        module (`torch.nn.Module`):
-            The module where we want to attach the hooks.
-        execution_device (`torch.device` or `Dict[str, torch.device]`, *optional*):
-            The device on which inputs and model weights should be placed before the forward pass. It can be one device
-            for the whole module, or a dictionary mapping module name to device.
-        offload (`bool`, *optional*, defaults to `False`):
-            Whether or not the weights should be offloaded after the forward pass. It can be one boolean for the whole
-            module, or a dictionary mapping module name to boolean.
-        weights_map (`Mapping[str, torch.Tensor]`, *optional*):
-            When the model weights are offloaded, a (potentially lazy) map from param names to the tensor values.
-        offload_buffers (`bool`, *optional*, defaults to `False`):
-            Whether or not to include the associated module's buffers when offloading.
-        module_name (`str`, *optional*, defaults to `""`):
-            The name of the module.
-        skip_keys (`str` or `List[str]`, *optional*):
-            A list of keys to ignore when moving inputs or outputs between devices.
-        preload_module_classes (`List[str]`, *optional*):
-            A list of classes whose instances should load all their weights (even in the submodules) at the beginning
-            of the forward. This should only be used for classes that have submodules which are registered but not
-            called directly during the forward, for instance if a `dense` linear layer is registered, but at forward,
-            `dense.weight` and `dense.bias` are used in some operations instead of calling `dense` directly.
-        tied_params_map (Optional[Dict[int, Dict[torch.device, torch.Tensor]]], *optional*, defaults to `None`):
-            A map of data pointers to dictionaries of devices to already dispatched tied weights. For a given execution
-            device, this parameter is useful to reuse the first available pointer of a shared weight for all others,
-            instead of duplicating memory.
-    """
-    # If one device and one offload, we've got one hook.
+    """`execution_device` and `offload` may be given per module name; a module named there is hooked as one block."""
+    common = {"skip_keys": skip_keys, "tied_params_map": tied_params_map}
+    offloading = {
+        "offload": True,
+        "weights_map": weights_map,
+        "offload_buffers": offload_buffers,
+        "module_name": module_name,
+        **common,
+    }
     if not isinstance(execution_device, Mapping) and not isinstance(offload, dict):
-        if not offload:
-            hook = AlignDevicesHook(
-                execution_device=execution_device,
-                io_same_device=True,
-                skip_keys=skip_keys,
-                place_submodules=True,
-                tied_params_map=tied_params_map,
-            )
-            add_hook_to_module(module, hook)
+        if offload:
+            attach_align_device_hook(module, execution_device=execution_device, **offloading)
         else:
-            attach_align_device_hook(
-                module,
-                execution_device=execution_device,
-                offload=True,
-                weights_map=weights_map,
-                offload_buffers=offload_buffers,
-                module_name=module_name,
-                skip_keys=skip_keys,
-                tied_params_map=tied_params_map,
+            add_hook_to_module(
+                module, AlignDevicesHook(execution_device, io_same_device=True, place_submodules=True, **common)
             )
         return
 
     if not isinstance(execution_device, Mapping):
-        execution_device = {key: execution_device for key in offload.keys()}
+        execution_device = dict.fromkeys(offload, execution_device)
     if not isinstance(offload, Mapping):
-        offload = {key: offload for key in execution_device.keys()}
+        offload = dict.fromkeys(execution_device, offload)
 
-    if module_name in execution_device and module_name in offload and not offload[module_name]:
-        hook = AlignDevicesHook(
-            execution_device=execution_device[module_name],
-            offload_buffers=offload_buffers,
-            io_same_device=(module_name == ""),
-            place_submodules=True,
-            skip_keys=skip_keys,
-            tied_params_map=tied_params_map,
-        )
-        add_hook_to_module(module, hook)
-        attach_execution_device_hook(
-            module, execution_device[module_name], skip_keys=skip_keys, tied_params_map=tied_params_map
-        )
-    elif module_name in execution_device and module_name in offload:
-        attach_align_device_hook(
-            module,
-            execution_device=execution_device[module_name],
-            offload=True,
-            weights_map=weights_map,
-            offload_buffers=offload_buffers,
-            module_name=module_name,
-            skip_keys=skip_keys,
-            preload_module_classes=preload_module_classes,
-            tied_params_map=tied_params_map,
-        )
-        if not hasattr(module, "_hf_hook"):
+    is_root = module_name == ""
+    if module_name in execution_device and module_name in offload:
+        device = execution_device[module_name]
+        if not offload[module_name]:
             hook = AlignDevicesHook(
-                execution_device=execution_device[module_name],
-                io_same_device=(module_name == ""),
-                skip_keys=skip_keys,
-                tied_params_map=tied_params_map,
+                device, offload_buffers=offload_buffers, io_same_device=is_root, place_submodules=True, **common
             )
             add_hook_to_module(module, hook)
-        attach_execution_device_hook(
-            module,
-            execution_device[module_name],
-            preload_module_classes=preload_module_classes,
-            skip_keys=skip_keys,
-            tied_params_map=tied_params_map,
-        )
-    elif module_name == "":
-        hook = AlignDevicesHook(
-            execution_device=execution_device.get(""),
-            io_same_device=True,
-            skip_keys=skip_keys,
-            tied_params_map=tied_params_map,
-        )
-        add_hook_to_module(module, hook)
+            attach_execution_device_hook(module, device, **common)
+        else:
+            attach_align_device_hook(
+                module, execution_device=device, preload_module_classes=preload_module_classes, **offloading
+            )
+            if not hasattr(module, "_hf_hook"):
+                add_hook_to_module(module, AlignDevicesHook(device, io_same_device=is_root, **common))
+            attach_execution_device_hook(module, device, preload_module_classes=preload_module_classes, **common)
+    elif is_root:
+        add_hook_to_module(module, AlignDevicesHook(execution_device.get(""), io_same_device=True, **common))
 
     for child_name, child in module.named_children():
-        child_name = f"{module_name}.{child_name}" if len(module_name) > 0 else child_name
         attach_align_device_hook_on_blocks(
             child,
             execution_device=execution_device,
             offload=offload,
             weights_map=weights_map,
             offload_buffers=offload_buffers,
-            module_name=child_name,
+            module_name=_child_name(module_name, child_name),
             preload_module_classes=preload_module_classes,
-            skip_keys=skip_keys,
-            tied_params_map=tied_params_map,
+            **common,
         )
 
 
 class CpuOffload(ModelHook):
-    """
-    Offloads a model on the CPU until its forward pass is called. The model will not be offloaded back to the CPU after
-    the forward, the user needs to call the `init_hook` method again for this.
-
-    Args:
-        execution_device(`str`, `int` or `torch.device`, *optional*):
-            The device on which the model should be executed. Will default to the MPS device if it's available, then
-            GPU 0 if there is a GPU, and finally to the CPU.
-        prev_module_hook (`UserCpuOffloadHook`, *optional*):
-            The hook sent back by [`cpu_offload_with_hook`] for a previous model in the pipeline you are running. If
-            passed, its offload method will be called just before the forward of the model to which this hook is
-            attached.
-    """
+    """Keeps the module on CPU until its forward, and then offloads the model of `prev_module_hook`."""
 
     def __init__(
         self,
@@ -735,7 +415,6 @@ class CpuOffload(ModelHook):
         prev_module_hook: Optional["UserCpuOffloadHook"] = None,
     ):
         self.prev_module_hook = prev_module_hook
-
         self.execution_device = execution_device if execution_device is not None else PartialState().default_device
 
     def init_hook(self, module):
@@ -743,30 +422,17 @@ class CpuOffload(ModelHook):
 
     @_compiler_disable
     def pre_forward(self, module, *args, **kwargs):
-        if self.prev_module_hook is not None and isinstance(self.prev_module_hook, UserCpuOffloadHook):
-            prev_module = self.prev_module_hook.model
-            prev_device = next(prev_module.parameters()).device
-
-            # Only offload the previous module if it is not already on CPU.
-            if prev_device != torch.device("cpu"):
-                self.prev_module_hook.offload()
-                clear_device_cache()
-
-        # If the current device is already the self.execution_device, we can skip the transfer.
-        current_device = next(module.parameters()).device
-        if current_device == self.execution_device:
+        prev = self.prev_module_hook
+        if isinstance(prev, UserCpuOffloadHook) and next(prev.model.parameters()).device != torch.device("cpu"):
+            prev.offload()
+            clear_device_cache()
+        if next(module.parameters()).device == self.execution_device:
             return args, kwargs
-
         module.to(self.execution_device)
         return send_to_device(args, self.execution_device), send_to_device(kwargs, self.execution_device)
 
 
 class UserCpuOffloadHook:
-    """
-    A simple hook grouping a model and a `ModelHook`, which provides easy APIs for to call the init method of the hook
-    or remove it entirely.
-    """
-
     def __init__(self, model, hook):
         self.model = model
         self.hook = hook
@@ -779,11 +445,7 @@ class UserCpuOffloadHook:
 
 
 class LayerwiseCastingHook(ModelHook):
-    r"""
-    A hook that casts the weights of a module to a high precision dtype for computation, and to a low precision dtype
-    for storage. This process may lead to quality loss in the output, but can significantly reduce the memory
-    footprint.
-    """
+    """Stores the module's weights in `storage_dtype` and casts them to `compute_dtype` for each forward."""
 
     _is_stateful = False
 

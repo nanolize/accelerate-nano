@@ -24,12 +24,9 @@ from .update import update_command_parser
 
 def get_config_parser(subparsers=None):
     parent_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    # The main config parser
     config_parser = config_command_parser(subparsers)
-    # The subparser to add commands to
     subcommands = config_parser.add_subparsers(title="subcommands", dest="subcommand")
 
-    # Then add other parsers with the parent parser
     default_command_parser(subcommands, parents=[parent_parser])
     update_command_parser(subcommands, parents=[parent_parser])
 
@@ -44,7 +41,6 @@ def main():
         config_parser.print_help()
         exit(1)
 
-    # Run
     args.func(args)
 
 

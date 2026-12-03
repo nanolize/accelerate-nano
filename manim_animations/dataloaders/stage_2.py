@@ -1,176 +1,64 @@
 # Copyright 2024 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file.
+import os
+import sys
 
 from manim import *
+
+sys.path.insert(0, os.path.dirname(__file__))  # only the manim CLI adds it itself
+from loader_layout import boxes, dataset, labeled, note, snippet, tile
+
+
+def stack_pairs(mobjects, anchor):
+    """Animations moving the mobjects in pairs onto the top left of `anchor`, each pair below the one before."""
+    for i, mobject in enumerate(mobjects):
+        target = mobject.generate_target()
+        if i % 2:
+            target.next_to(mobjects[i - 1].target, direction=RIGHT, buff=0.01)
+        else:
+            target.next_to(anchor, buff=-0.25 * (i // 2 + 1), direction=UP, aligned_edge=LEFT)
+    return [MoveToTarget(mobject, run_time=1.5) for mobject in mobjects]
 
 
 class Stage2(Scene):
     def construct(self):
-        # The dataset items
-        fill = Rectangle(height=0.46,width=0.46).set_stroke(width=0)
-        columns = [
-            VGroup(*[Rectangle(height=0.25,width=0.25,color="green") for i in range(8)]).arrange(RIGHT,buff=0)
-            for j in range(4)
-        ]
-        dataset_recs = VGroup(*columns).arrange(UP, buff=0)
-        dataset_text = Text("Dataset", font_size=24)
-        dataset = Group(dataset_recs,dataset_text).arrange(DOWN, buff=0.5, aligned_edge=DOWN)
-        dataset.move_to([-2,0,0])
-        self.add(dataset)
-        
-        code = Code(
-            code="dataloader = DataLoader(...)\nfor batch in dataloader():\n\t...",
-            tab_width=4,
-            background="window",
-            language="Python",
-            font="Monospace",
-            font_size=14,
-            corner_radius=.2,
-            insert_line_no=False,
-            line_spacing=.75,
-            style=Code.styles_list[1],
-        )
-        code.move_to([-3.5, 2.5, 0])
-        self.add(code)
-
-        # The dataloader itself
-        dataloader = Group(
-            Rectangle(color="red", height=2, width=2),
-            Text("DataLoader", font_size=24)
-        ).arrange(DOWN, buff=.5, aligned_edge=DOWN)
-
-        sampler = Group(
-            Rectangle(color="blue", height=1, width=1),
-            Text("Sampler", font_size=12)
-        ).arrange(DOWN, buff=.25, aligned_edge=DOWN)
-        dataloader.move_to([1, 0, 0])
-        sampler.move_to([.75,.25,0])
-        self.add(dataloader)
-        self.add(sampler)
-
-        gpu_1 = Group(
-            Rectangle(color="white", height=1, width=1),
-            Text("GPU 1", font_size=12)
-        ).arrange(DOWN, buff=.25, aligned_edge=DOWN).move_to([4, 2, 0])
-        gpu_2 = Group(
-            Rectangle(color="white", height=1, width=1),
-            Text("GPU 2", font_size=12)
-        ).arrange(DOWN, buff=.25, aligned_edge=DOWN).move_to([4, .5, 0])
-        gpu_3 = Group(
-            Rectangle(color="white", height=1, width=1),
-            Text("GPU 3", font_size=12)
-        ).arrange(DOWN, buff=.25, aligned_edge=DOWN).move_to([4, -1, 0])
-        gpu_4 = Group(
-            Rectangle(color="white", height=1, width=1),
-            Text("GPU 4", font_size=12)
-        ).arrange(DOWN, buff=.25, aligned_edge=DOWN).move_to([4, -2.5, 0])
-        gpus = [gpu_1[0], gpu_2[0], gpu_3[0], gpu_4[0]]
-        self.add(gpu_1, gpu_2, gpu_3, gpu_4)
-
-        # Animate their existence
+        data = dataset(["green"] * 4)
+        dataloader = labeled(Rectangle(color="red", height=2, width=2), "DataLoader", 24, 0.5).move_to([1, 0, 0])
+        sampler = labeled(Rectangle(color="blue", height=1, width=1), "Sampler").move_to([0.75, 0.25, 0])
+        gpus = boxes("white", "GPU {}", 4)
+        code = snippet("dataloader = DataLoader(...)\nfor batch in dataloader():\n\t...")
+        self.add(data, code, dataloader, sampler, *gpus)
         self.play(
-            Create(gpu_1[0], run_time=0.5),
-            Create(gpu_2[0], run_time=0.5),
-            Create(gpu_3[0], run_time=0.5),
-            Create(gpu_4[0], run_time=0.5),
-            Create(dataset_recs, run_time=1),
-            Create(sampler[0], run_time=1),
-            Create(dataloader[0], run_time=1)
+            *[Create(gpu[0], run_time=0.5) for gpu in gpus],
+            *[Create(group[0], run_time=1) for group in (data, sampler, dataloader)],
         )
 
-        step_1 = MarkupText(
-            f"Without any special care, \nthe same data is sent though each sampler, \nand the same samples are spit out on each GPU",
-            font_size=18
+        step = note(
+            "Without any special care, \nthe same data is sent though each sampler, \n"
+            "and the same samples are spit out on each GPU",
+            [0, -2.5, 0],
         )
-        step_1.move_to([0, -2.5, 0])
-        self.play(
-            Write(step_1, run_time=4),
-        )
+        self.play(Write(step, run_time=4))
 
-        first_animations = []
-        second_animations = []
-
-
-        colors = ["BLUE_E", "DARK_BROWN", "GOLD_E", "GRAY_A"]
-        current_color = colors[0]
-        buff = 0
-        lr_buff = .25
-        old_target = None
-        new_datasets = []
-        for i,data in enumerate(dataset_recs[-1]):
-            if i % 2 == 0:
-                # current_color = colors[i//2]
-                current_color = "BLUE_E"
-            dataset_target = Rectangle(height=0.46/2,width=0.46/2).set_stroke(width=0.).set_fill(current_color, opacity=0.7)
-            dataset_target.move_to(data)
-            dataset_target.generate_target()
-            aligned_edge = ORIGIN
-            if i % 2 == 0:
-                old_target = dataset_target.target
-                buff -= .25
-                aligned_edge = LEFT
-                dataset_target.target.next_to(
-                    sampler, buff=buff, direction=UP,
-                    aligned_edge=LEFT
-                )
-            else:
-                dataset_target.target.next_to(
-                    old_target, direction=RIGHT, buff=0.01,
-                )
-            new_datasets.append(dataset_target)
-            first_animations.append(data.animate(run_time=0.5).set_stroke(current_color))
-            second_animations.append(MoveToTarget(dataset_target, run_time=1.5))
-        self.play(*first_animations)
-        self.play(*second_animations)
+        top_row = data[0][-1]
+        tiles = [tile("BLUE_E").move_to(cell) for cell in top_row]
+        to_sampler = stack_pairs(tiles, sampler)
+        self.play(*[cell.animate(run_time=0.5).set_stroke("BLUE_E") for cell in top_row])
+        self.play(*to_sampler)
         self.wait()
-
-        move_animation = []
-
-        for j,gpu in enumerate(gpus):
-            buff = 0
-            for i,data in enumerate(new_datasets):
-                if i % 2 == 0:
-                    current_color = colors[i//2]
-                if j != 3:
-                    data = data.copy()
-                data.generate_target()
-                aligned_edge = ORIGIN
-                if i % 2 == 0:
-                    old_target = data.target
-                    buff -= .25
-                    aligned_edge = LEFT
-                    data.target.next_to(
-                        gpu, buff=buff, direction=UP,
-                        aligned_edge=LEFT
-                    )
-                else:
-                    data.target.next_to(
-                        old_target, direction=RIGHT, buff=0.01,
-                    )
-                move_animation.append(MoveToTarget(data, run_time=1.5))
-
-
-        self.play(*move_animation)
-
-        self.remove(step_1)
-        step_2 = MarkupText(
-            f"This behavior is undesireable, because we want\neach GPU to see different data for efficient training.",
-            font_size=18
-        )
-        step_2.move_to([0, -2.5, 0])
-
+        # The last GPU receives the tiles themselves, the others copies.
         self.play(
-            Write(step_2, run_time=2.5),
+            *[
+                move
+                for gpu in gpus
+                for move in stack_pairs(tiles if gpu is gpus[-1] else [t.copy() for t in tiles], gpu[0])
+            ]
         )
+
+        self.remove(step)
+        step = note(
+            "This behavior is undesireable, because we want\neach GPU to see different data for efficient training.",
+            [0, -2.5, 0],
+        )
+        self.play(Write(step, run_time=2.5))
         self.wait()

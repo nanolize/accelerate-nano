@@ -1,21 +1,17 @@
-# Copyright 2025 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import argparse
 import json
 
 import matplotlib.pyplot as plt
+
+
+# Output file prefix of each run of `main.py` and its label, in plotting order
+RUNS = {
+    "torch_optimizer_before_fsdp_not_fixed": "Optimizer Before FSDP (w/o fix)",
+    "torch_optimizer_before_fsdp_fixed": "Optimizer Before FSDP (w/ fix)",
+    "torch_optimizer_after_fsdp": "Optimizer After FSDP",
+    "accelerate": "Accelerate",
+}
+COLORS = ["#2ecc71", "#e74c3c", "#3498db", "#f1c40f"]
 
 
 def parse_args():
@@ -37,78 +33,49 @@ def parse_args():
 
 
 def filter_data(data, memory_threshold, filter_partition, key):
-    timestamps = data["timestamps"]
-    memory = data[key]
+    "Returns the timestamps and the `key` series without the points of the first partition under the threshold."
+    partition_end = int(len(data["timestamps"]) * filter_partition)
+    kept = [
+        point
+        for i, point in enumerate(zip(data["timestamps"], data[key]))
+        if i >= partition_end or point[1] >= memory_threshold
+    ]
+    return [t for t, _ in kept], [memory for _, memory in kept]
 
-    mid_point = int(len(timestamps) * filter_partition)
-    filtered_times = []
-    filtered_memory = []
-    for i, (t, m) in enumerate(zip(timestamps, memory)):
-        if i < mid_point and m < memory_threshold:
-            continue
-        filtered_times.append(t)
-        filtered_memory.append(m)
-    return filtered_times, filtered_memory
+
+def plot_memory_usage(data, labels, memory_threshold, filter_partition, key, kind):
+    fig, ax = plt.subplots(figsize=(15, 5))
+    for data_item, label, color in zip(data, labels, COLORS):
+        timestamps, memory = filter_data(data_item, memory_threshold, filter_partition, key)
+        ax.plot(timestamps, memory, label=label, color=color, linewidth=2)
+
+    ax.set_xlabel("Time (s)", fontsize=12)
+    ax.set_ylabel(f"{kind} Memory (GB)", fontsize=12)
+    ax.set_title(f"{kind} Memory Usage Over Time", fontsize=14, pad=15)
+    ax.grid(True, linestyle="--", alpha=0.7)
+    ax.legend(frameon=True, fancybox=True, shadow=True, fontsize=10)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    plt.tight_layout()
+    return fig
 
 
 def compare_memory_usage(data, labels, memory_threshold, filter_partition):
+    "Returns the figure of the allocated memory and the one of the reserved memory."
     plt.style.use("seaborn-v0_8")
-    colors = ["#2ecc71", "#e74c3c", "#3498db", "#f1c40f"]
-
-    fig1, ax1 = plt.subplots(figsize=(15, 5))
-    for data_item, label, color in zip(data, labels, colors):
-        timestamps, allocated = filter_data(data_item, memory_threshold, filter_partition, "allocated_memory")
-        ax1.plot(timestamps, allocated, label=label, color=color, linewidth=2)
-
-    ax1.set_xlabel("Time (s)", fontsize=12)
-    ax1.set_ylabel("Allocated Memory (GB)", fontsize=12)
-    ax1.set_title("Allocated Memory Usage Over Time", fontsize=14, pad=15)
-    ax1.grid(True, linestyle="--", alpha=0.7)
-    ax1.legend(frameon=True, fancybox=True, shadow=True, fontsize=10)
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
-    plt.tight_layout()
-
-    fig2, ax2 = plt.subplots(figsize=(15, 5))
-    for data_item, label, color in zip(data, labels, colors):
-        timestamps, reserved = filter_data(data_item, memory_threshold, filter_partition, "reserved_memory")
-        ax2.plot(timestamps, reserved, label=label, color=color, linewidth=2)
-
-    ax2.set_xlabel("Time (s)", fontsize=12)
-    ax2.set_ylabel("Reserved Memory (GB)", fontsize=12)
-    ax2.set_title("Reserved Memory Usage Over Time", fontsize=14, pad=15)
-    ax2.grid(True, linestyle="--", alpha=0.7)
-    ax2.legend(frameon=True, fancybox=True, shadow=True, fontsize=10)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
-    plt.tight_layout()
-
-    return fig1, fig2
+    return [
+        plot_memory_usage(data, labels, memory_threshold, filter_partition, f"{kind.lower()}_memory", kind)
+        for kind in ("Allocated", "Reserved")
+    ]
 
 
 if __name__ == "__main__":
     args = parse_args()
-    DIR = args.dir
-    with open(f"{DIR}/torch_optimizer_before_fsdp_not_fixed_memory_usage.json") as f:
-        optimizer_before_fsdp_not_fixed = json.load(f)
+    data = []
+    for run in RUNS:
+        with open(f"{args.dir}/{run}_memory_usage.json") as f:
+            data.append(json.load(f))
 
-    with open(f"{DIR}/torch_optimizer_after_fsdp_memory_usage.json") as f:
-        optimizer_after_fsdp = json.load(f)
-
-    with open(f"{DIR}/torch_optimizer_before_fsdp_fixed_memory_usage.json") as f:
-        optimizer_before_fsdp_fixed = json.load(f)
-
-    with open(f"{DIR}/accelerate_memory_usage.json") as f:
-        accelerate = json.load(f)
-
-    data = [optimizer_before_fsdp_not_fixed, optimizer_before_fsdp_fixed, optimizer_after_fsdp, accelerate]
-    labels = [
-        "Optimizer Before FSDP (w/o fix)",
-        "Optimizer Before FSDP (w/ fix)",
-        "Optimizer After FSDP",
-        "Accelerate",
-    ]
-
-    fig1, fig2 = compare_memory_usage(data, labels, args.memory_threshold, args.filter_partition)
-    fig1.savefig(f"{DIR}/allocated_memory.png")
-    fig2.savefig(f"{DIR}/reserved_memory.png")
+    figures = compare_memory_usage(data, list(RUNS.values()), args.memory_threshold, args.filter_partition)
+    for fig, kind in zip(figures, ("allocated", "reserved")):
+        fig.savefig(f"{args.dir}/{kind}_memory.png")

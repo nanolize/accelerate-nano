@@ -1,18 +1,6 @@
 #!/usr/bin/env python
-
 # Copyright 2025 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file of the repository.
 
 import enum
 import logging
@@ -28,12 +16,10 @@ class ConversionStatus(enum.Enum):
     REMOVED = -1
 
 
+# FSDP1 key -> FSDP2 key, or why FSDP2 has no such key; a key that is not listed is carried over unchanged
 ARGUMENT_KEY_MAPPING = {
-    # New keys in FSDP2
     "fsdp_version": "fsdp_version",
     "fsdp_reshard_after_forward": "fsdp_reshard_after_forward",
-    # https://github.com/pytorch/torchtitan/blob/main/docs/fsdp.md
-    # https://huggingface.co/docs/accelerate/en/usage_guides/fsdp
     "fsdp_auto_wrap_policy": "fsdp_auto_wrap_policy",
     "fsdp_backward_prefetch": ConversionStatus.REMOVED,
     "fsdp_forward_prefetch": ConversionStatus.NOT_YET_IMPLEMENTED,
@@ -48,21 +34,17 @@ ARGUMENT_KEY_MAPPING = {
     "fsdp_activation_checkpointing": "fsdp_activation_checkpointing",
 }
 
+_RESHARD_AFTER_FORWARD = {
+    "FULL_SHARD": True,
+    "SHARD_GRAD_OP": False,
+    "HYBRID_SHARD": True,
+    "HYBRID_SHARD_ZERO2": False,
+    "NO_SHARD": False,
+}
+# `fsdp_reshard_after_forward` is there for configs that give it a sharding strategy, as FSDP1 ones may
 ARGUMENT_VALUE_MAPPING = {
-    "fsdp_sharding_strategy": {
-        "FULL_SHARD": True,
-        "SHARD_GRAD_OP": False,
-        "HYBRID_SHARD": True,
-        "HYBRID_SHARD_ZERO2": False,
-        "NO_SHARD": False,
-    },
-    "fsdp_reshard_after_forward": {  # Needed to convert newly created configs using FSDP1 to FSDP2
-        "FULL_SHARD": True,
-        "SHARD_GRAD_OP": False,
-        "HYBRID_SHARD": True,
-        "HYBRID_SHARD_ZERO2": False,
-        "NO_SHARD": False,
-    },
+    "fsdp_sharding_strategy": _RESHARD_AFTER_FORWARD,
+    "fsdp_reshard_after_forward": dict(_RESHARD_AFTER_FORWARD),
 }
 
 logger = logging.getLogger(__name__)
@@ -80,13 +62,12 @@ def _validate_to_fsdp2_args(args):
 
 
 def convert_config_to_fsdp2(config: dict) -> dict:
+    # Changes and returns `config`; one without FSDP settings or already of version 2 is returned as it is.
     fsdp_config = config.get("fsdp_config", {})
 
     if not fsdp_config:
         logger.info("No FSDP config found in the config file, skipping conversion...")
         return config
-
-    new_fsdp_config = {}
 
     if fsdp_config.get("fsdp_version", 1) == 2:
         logger.warning("Config already specifies FSDP2, skipping conversion...")
@@ -95,30 +76,17 @@ def convert_config_to_fsdp2(config: dict) -> dict:
         )
         return config
 
+    new_fsdp_config = {}
     for key, value in fsdp_config.items():
-        conversion_status = ARGUMENT_KEY_MAPPING.get(key, None)
-        # Key not in the mapping at all: carry it over unchanged. (ConversionStatus
-        # values must fall through to the REMOVED / NOT_YET_IMPLEMENTED handling
-        # below, otherwise those FSDP1-only keys would leak into the FSDP2 config.)
-        if conversion_status is None:
-            new_fsdp_config[key] = value
-            continue
-
-        if conversion_status == ConversionStatus.REMOVED:
+        new_key = ARGUMENT_KEY_MAPPING.get(key, key)
+        if new_key == ConversionStatus.REMOVED:
             logger.warning(f"Argument {key} has been removed in FSDP2, skipping this key...")
-            continue
-
-        if conversion_status == ConversionStatus.NOT_YET_IMPLEMENTED:
+        elif new_key == ConversionStatus.NOT_YET_IMPLEMENTED:
             logger.warning(f"Argument {key} is not yet implemented in FSDP2, skipping this key...")
-            continue
-
-        if conversion_status is None:
-            logger.warning(f"Argument {key} is not being converted, skipping this key...")
-            new_fsdp_config[key] = value
         else:
             if key in ARGUMENT_VALUE_MAPPING:
                 value = ARGUMENT_VALUE_MAPPING[key].get(value, value)
-            new_fsdp_config[ARGUMENT_KEY_MAPPING[key]] = value
+            new_fsdp_config[new_key] = value
 
     new_fsdp_config["fsdp_version"] = 2
     config["fsdp_config"] = new_fsdp_config

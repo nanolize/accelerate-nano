@@ -1,16 +1,5 @@
 # Copyright 2022 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file.
 import json
 import os
 from datetime import date
@@ -19,159 +8,90 @@ from pathlib import Path
 from tabulate import DataRow, TableFormat, tabulate
 
 
+bars = DataRow("", "|", "|")
 hf_table_format = TableFormat(
     lineabove=None,
     linebelowheader=None,
     linebetweenrows=None,
     linebelow=None,
-    headerrow=DataRow("", "|", "|"),
-    datarow=DataRow("", "|", "|"),
+    headerrow=bars,
+    datarow=bars,
     padding=1,
     with_header_hide=None,
 )
 
 
-failed = []
+def table(rows, headers):
+    return tabulate(rows, headers=headers, tablefmt=hf_table_format, stralign="right")
+
+
+def plain(text):
+    return {"type": "plain_text", "text": text, "emoji": True}
+
+
+def section(text):
+    return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+
+
+test_type = os.environ.get("TEST_TYPE", "")
+payload = [{"type": "header", "text": plain(f"🤗 Accelerate nightly {test_type} test results")}]
+
+# One (log name, {test file: [[class, test], ...]}) pair per log that holds failed tests; the logs are consumed.
 group_info = []
-
-no_error_payload = {"type": "section", "text": {"type": "plain_text", "text": "No failed tests! 🤗", "emoji": True}}
-
-payload = [
-    {
-        "type": "header",
-        "text": {
-            "type": "plain_text",
-            "text": f"🤗 Accelerate nightly {os.environ.get('TEST_TYPE', '')} test results",
-            "emoji": True,
-        },
-    }
-]
-
-total_num_failed = 0
 for log in Path().glob("*.log"):
-    section_num_failed = 0
+    files2failed = {}
     with open(log) as f:
         for line in f:
             line = json.loads(line)
-            if line.get("nodeid", "") != "":
-                test = line["nodeid"]
-                if line.get("duration", None) is not None:
-                    duration = f"{line['duration']:.4f}"
-                    if line.get("outcome", "") == "failed":
-                        section_num_failed += 1
-                        failed.append([test, duration, log.name.split("_")[0]])
-                        total_num_failed += 1
-    group_info.append([str(log), section_num_failed, failed])
-    failed = []
+            if line.get("nodeid", "") != "" and line.get("duration") is not None and line.get("outcome") == "failed":
+                file, *test = line["nodeid"].split("::")
+                files2failed.setdefault(file.split("/")[-1], []).append(test)
+    if files2failed:
+        group_info.append((str(log), files2failed))
     log.unlink()
 
-message = ""
-all_files2failed = []
-if total_num_failed > 0:
-    for name, num_failed, failed_tests in group_info:
-        if num_failed > 0:
-            if num_failed == 1:
-                message += f"*{name[1:]}: {num_failed} failed test*\n"
-            else:
-                message += f"*{name[1:]}: {num_failed} failed tests*\n"
-            failed_table = []
-            files2failed = {}
-            for test in failed_tests:
-                data = test[0].split("::")
-                data[0] = data[0].split("/")[-1]
-                if data[0] not in files2failed:
-                    files2failed[data[0]] = [data[1:]]
-                else:
-                    files2failed[data[0]] += [data[1:]]
-                failed_table.append(data)
-
-            files = [test[0] for test in failed_table]
-            individual_files = list(set(files))
-            # Count number of instances in failed_tests
-            table = []
-            for file in individual_files:
-                table.append([file, len(files2failed[file])])
-
-            failed_table = tabulate(
-                table,
-                headers=["Test Location", "Num Failed"],
-                tablefmt=hf_table_format,
-                stralign="right",
-            )
-            message += f"\n```\n{failed_table}\n```"
-            all_files2failed.append(files2failed)
+if group_info:
+    message = ""
+    for name, files2failed in group_info:
+        num_failed = sum(map(len, files2failed.values()))
+        message += f"*{name[1:]}: {num_failed} failed test{'' if num_failed == 1 else 's'}*\n"
+        # set(list(...)) keeps the row order of a set built from every failed test's file.
+        counts = [[file, len(files2failed[file])] for file in set(list(files2failed))]
+        message += f"\n```\n{table(counts, ['Test Location', 'Num Failed'])}\n```"
     if len(message) > 3000:
         err = "Too many failed tests, please see the full report in the Action results."
-        offset = len(err) + 10
-        message = message[: 3000 - offset] + f"\n...\n```\n{err}"
+        message = message[: 2990 - len(err)] + f"\n...\n```\n{err}"
     print(f"### {message}")
 else:
     message = "No failed tests! 🤗"
     print(f"## {message}")
-    payload.append(no_error_payload)
+    payload.append({"type": "section", "text": plain(message)})
 
-if os.environ.get("TEST_TYPE", "") != "":
+if test_type != "":
     from slack_sdk import WebClient
 
     client = WebClient(token=os.environ["SLACK_API_TOKEN"])
-    if message != "No failed tests! 🤗":
-        md_report = {
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": message,
-            },
+    if group_info:
+        details = section("*For more details:*")
+        details["accessory"] = {
+            "type": "button",
+            "text": plain("Check Action results"),
+            "url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
         }
-        payload.append(md_report)
-        action_button = {
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": "*For more details:*",
-            },
-            "accessory": {
-                "type": "button",
-                "text": {
-                    "type": "plain_text",
-                    "text": "Check Action results",
-                    "emoji": True,
-                },
-                "url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
-            },
-        }
-        payload.append(action_button)
-        date_report = {
-            "type": "context",
-            "elements": [
-                {
-                    "type": "plain_text",
-                    "text": f"Nightly {os.environ.get('TEST_TYPE')} test results for {date.today()}",
-                }
-            ],
-        }
-        payload.append(date_report)
-    response = client.chat_postMessage(channel="#accelerate-ci-daily", text=message, blocks=payload)
-    ts = response.data["ts"]
-    for failed_file in all_files2failed:
-        for test_location, test_failures in failed_file.items():
-            # Keep only the first instance of the test name
+        today = {"type": "plain_text", "text": f"Nightly {test_type} test results for {date.today()}"}
+        payload += [section(message), details, {"type": "context", "elements": [today]}]
+    ts = client.chat_postMessage(channel="#accelerate-ci-daily", text=message, blocks=payload).data["ts"]
+    for _, files2failed in group_info:
+        for test_location, test_failures in files2failed.items():
+            # A class name is shown only on the first of its consecutive rows.
             test_class = ""
-            for i, row in enumerate(test_failures):
+            for row in test_failures:
                 if row[0] != test_class:
                     test_class = row[0]
                 else:
-                    test_failures[i][0] = ""
-
-            payload = {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f"Test location: {test_location}\n```\n{tabulate(test_failures, headers=['Class', 'Test'], tablefmt=hf_table_format, stralign='right')}\n```",
-                },
-            }
-
+                    row[0] = ""
             client.chat_postMessage(
                 channel="#accelerate-ci-daily",
                 thread_ts=ts,
-                blocks=[payload],
+                blocks=[section(f"Test location: {test_location}\n```\n{table(test_failures, ['Class', 'Test'])}\n```")],
             )

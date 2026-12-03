@@ -1,21 +1,4 @@
-# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""
-Example of training with ND parallel using accelerate's ParallelismConfig
-"""
-
+# Copyright 2025 The HuggingFace Inc. team. Licensed under the Apache License, Version 2.0.
 import argparse
 import warnings
 
@@ -47,31 +30,30 @@ def parse_args():
     parser.add_argument("--cp-size", type=int, default=1)
     parser.add_argument("--sequence-length", type=int, default=1024)
     parser.add_argument("--num-steps", type=int, default=1000)
-    parser.add_argument("--save-dir", type=str, default="./outputs")
+    parser.add_argument("--save-dir", default="./outputs")
     parser.add_argument("--checkpoint-frequency", type=int, default=100)
-    parser.add_argument("--model-name", type=str, default=MODEL_ID)
-
+    parser.add_argument("--model-name", default=MODEL_ID)
     return parser.parse_args()
 
 
 def forward(model, batch, optimizer, accelerator: Accelerator):
-    batch["position_ids"] = torch.arange(0, batch["input_ids"].size(1), device=batch["input_ids"].device).unsqueeze(0)
-    # We need both labels and shift_labels, as the loss computation in the model is hidden behind `if labels is not None`, but the loss computation
-    # itself prioritzes shift_labels (if provided) which are the correct ones (due to labels being wrong if cp enabled)
-    buffers = [batch["input_ids"], batch["shift_labels"], batch["labels"], batch["position_ids"]]
+    """One optimization step; returns the loss averaged over the data and context parallel devices."""
+    input_ids = batch["input_ids"]
+    batch["position_ids"] = torch.arange(0, input_ids.size(1), device=input_ids.device).unsqueeze(0)
+    # The model only computes a loss when `labels` is passed, but then prefers `shift_labels`, the only correct
+    # ones once context parallelism has split the sequence.
+    buffers = [input_ids, batch["shift_labels"], batch["labels"], batch["position_ids"]]
     with accelerator.maybe_context_parallel(
         buffers=buffers, buffer_seq_dims=[1, 1, 1, 1], no_restore_buffers=set(buffers)
     ):
-        # To get the proper loss value, we need to average across devices that are participating in data parallel/context parallel training
-        # As for DP we have a different batch on each device and for CP we essentially have a different part of sequences on each device
-        # I.e. with causal modelling and seq_len 1024, this dimension becomes another batch dimension of sorts
+        # Each of these devices sees another batch (data parallel) or another part of the sequence (context
+        # parallel), so the reported loss is their average.
         loss_reduce_grp = (
             accelerator.torch_device_mesh["dp_cp"].get_group()
             if accelerator.parallelism_config.dp_cp_dim_names
             else None
         )
-        outputs = model(**batch)
-        loss = outputs.loss
+        loss = model(**batch).loss
         accelerator.backward(loss)
         optimizer.step()
         optimizer.zero_grad(set_to_none=False)
@@ -88,7 +70,7 @@ def train(args):
         cp_size=args.cp_size,
     )
 
-    # FSDP needs extra configuration, so we properly shard the model
+    # Sharding the model, which context parallelism needs as well, goes through FSDP2.
     fsdp2_plugin = None
     if parallelism_config.dp_shard_enabled or parallelism_config.cp_enabled:
         fsdp2_plugin = FullyShardedDataParallelPlugin(
@@ -103,12 +85,10 @@ def train(args):
     )
     accelerator.init_trackers("nd_parallel_training")
 
-    # If TP was enabled, we need to tell transformers to prepare the model for us
-    model_kwargs = (
-        {"tp_size": args.tp_size, "tp_plan": "auto", "device_mesh": accelerator.torch_device_mesh}
-        if args.tp_size > 1
-        else {}
-    )
+    # Tensor parallelism is applied by transformers when the model is loaded.
+    model_kwargs = {}
+    if args.tp_size > 1:
+        model_kwargs = {"tp_size": args.tp_size, "tp_plan": "auto", "device_mesh": accelerator.torch_device_mesh}
     model = AutoModelForCausalLM.from_pretrained(
         args.model_name,
         torch_dtype=torch.bfloat16,
@@ -133,7 +113,7 @@ def train(args):
 
         loss = forward(model, batch, optimizer, accelerator)
 
-        # We report TPS per device, so we divide by the number of devices in the non-data parallel dimension
+        # Throughput is reported per device: a sequence is spread over the non data parallel devices.
         metrics = performance_tracker.step(
             batch["input_ids"].shape[1] / parallelism_config.non_data_parallel_size, model_flops_per_token
         )
@@ -164,8 +144,6 @@ if __name__ == "__main__":
     set_seed(42)
     args = parse_args()
     if args.dp_shard_size == 1 and args.tp_size > 1:
-        # We currently don't support saving with `save_state` when using only
-        # tensor parallelism, fsdp must be enabled
         warnings.warn(
             "Accelerator.save_state() is not yet supported with pure tensor parallel training. Training will work, but intermediate checkpoints will not be saved."
         )

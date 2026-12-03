@@ -42,109 +42,82 @@ from ..utils import (
 def env_command_parser(subparsers=None):
     if subparsers is not None:
         parser = subparsers.add_parser("env")
+        parser.set_defaults(func=env_command)
     else:
         parser = argparse.ArgumentParser("Accelerate env command")
 
     parser.add_argument(
         "--config_file", default=None, help="The config file to use for the default values in the launching script."
     )
-
-    if subparsers is not None:
-        parser.set_defaults(func=env_command)
     return parser
 
 
 def env_command(args):
-    pt_version = torch.__version__
-    pt_cuda_available = torch.cuda.is_available()
-    pt_xpu_available = is_xpu_available()
-    pt_mlu_available = is_mlu_available()
-    pt_sdaa_available = is_sdaa_available()
-    pt_musa_available = is_musa_available()
-    pt_npu_available = is_npu_available()
-    pt_neuron_available = is_neuron_available()
-    pt_mps_available = is_mps_available()
-    pt_supa_available = is_supa_available()
-
-    accelerator = "N/A"
-    if pt_supa_available:
-        accelerator = "SUPA"
-    elif pt_cuda_available:
-        accelerator = "CUDA"
-    elif pt_xpu_available:
-        accelerator = "XPU"
-    elif pt_mlu_available:
-        accelerator = "MLU"
-    elif pt_sdaa_available:
-        accelerator = "SDAA"
-    elif pt_musa_available:
-        accelerator = "MUSA"
-    elif pt_npu_available:
-        accelerator = "NPU"
-    elif pt_neuron_available:
-        accelerator = "NEURON"
-    elif pt_mps_available:
-        accelerator = "MPS"
+    # In the order of preference for the reported accelerator.
+    available = {
+        "SUPA": is_supa_available(),
+        "CUDA": torch.cuda.is_available(),
+        "XPU": is_xpu_available(),
+        "MLU": is_mlu_available(),
+        "SDAA": is_sdaa_available(),
+        "MUSA": is_musa_available(),
+        "NPU": is_npu_available(),
+        "NEURON": is_neuron_available(),
+        "MPS": is_mps_available(),
+    }
 
     accelerate_config = "Not found"
-    # Get the default from the config file.
     if args.config_file is not None or os.path.isfile(default_config_file):
         accelerate_config = load_config_from_file(args.config_file).to_dict()
 
-    bash_location = which("accelerate") or "Not found"
     info = {
         "`Accelerate` version": version,
         "Platform": platform.platform(),
-        "`accelerate` bash location": bash_location,
+        "`accelerate` bash location": which("accelerate") or "Not found",
         "Python version": platform.python_version(),
         "Numpy version": np.__version__,
-        "PyTorch version": f"{pt_version}",
-        "PyTorch accelerator": accelerator,
+        "PyTorch version": f"{torch.__version__}",
+        "PyTorch accelerator": next((name for name, found in available.items() if found), "N/A"),
         "System RAM": f"{psutil.virtual_memory().total / 1024**3:.2f} GB",
     }
-    if pt_supa_available:
+    if available["SUPA"]:
         info["SUPA type"] = torch.supa.get_device_name()
-    elif pt_cuda_available:
+    elif available["CUDA"]:
         info["GPU type"] = torch.cuda.get_device_name()
-    elif pt_xpu_available:
+    elif available["XPU"]:
         info["XPU type"] = torch.xpu.get_device_name()
-    elif pt_mlu_available:
+    elif available["MLU"]:
         info["MLU type"] = torch.mlu.get_device_name()
-    elif pt_sdaa_available:
+    elif available["SDAA"]:
         info["SDAA type"] = torch.sdaa.get_device_name()
-    elif pt_musa_available:
+    elif available["MUSA"]:
         info["MUSA type"] = torch.musa.get_device_name()
-    elif pt_neuron_available:
+    elif available["NEURON"]:
         info["NEURON type"] = torch.neuron.get_device_name()
-    elif pt_mps_available:
+    elif available["MPS"]:
         try:
             mps_type = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
         except Exception:
             mps_type = platform.processor() or "Apple Silicon"
         info["MPS type"] = mps_type
-    elif pt_npu_available:
+    elif available["NPU"]:
         info["CANN version"] = torch.version.cann
 
     print("\nCopy-and-paste the text below in your GitHub issue\n")
     print("\n".join([f"- {prop}: {val}" for prop, val in info.items()]))
 
     print("- `Accelerate` default config:" if args.config_file is None else "- `Accelerate` config passed:")
-    accelerate_config_str = (
-        "\n".join([f"\t- {prop}: {val}" for prop, val in accelerate_config.items()])
-        if isinstance(accelerate_config, dict)
-        else f"\t{accelerate_config}"
-    )
-    print(accelerate_config_str)
+    if isinstance(accelerate_config, dict):
+        print("\n".join([f"\t- {prop}: {val}" for prop, val in accelerate_config.items()]))
+    else:
+        print(f"\t{accelerate_config}")
 
     info["`Accelerate` configs"] = accelerate_config
-
     return info
 
 
 def main() -> int:
-    parser = env_command_parser()
-    args = parser.parse_args()
-    env_command(args)
+    env_command(env_command_parser().parse_args())
     return 0
 
 

@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`huggingface/accelerate`](https://github.com/huggingface/accelerate/tree/bcc1fe6c8a53945effd3987caf6ee2069148ae84)** (`bcc1fe6c`).
+> **−43.6% rewritten tokens** (`397,519 → 224,069`) · **49 / 49 capabilities kept** · **153 / 153 frozen behavior checks pass** · **7 / 7 installation checks pass** *(CPU-only run `acccpu1`)*
+>
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, differences from upstream, and known gaps, or view the **[project page accelerate demo](https://nanolize.github.io/nanolize-project-page/results/accelerate/)**.
+> The original upstream README is preserved below.
+
+---
+
 <!---
 Copyright 2021 The HuggingFace Team. All rights reserved.
 

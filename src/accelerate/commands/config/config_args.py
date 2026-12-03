@@ -30,46 +30,43 @@ hf_cache_home = os.path.expanduser(
     os.environ.get("HF_HOME", os.path.join(os.environ.get("XDG_CACHE_HOME", "~/.cache"), "huggingface"))
 )
 cache_dir = os.path.join(hf_cache_home, "accelerate")
-default_json_config_file = os.path.join(cache_dir, "default_config.yaml")
-default_yaml_config_file = os.path.join(cache_dir, "default_config.yaml")
-
-# For backward compatibility: the default config is the json one if it's the only existing file.
-if os.path.isfile(default_yaml_config_file) or not os.path.isfile(default_json_config_file):
-    default_config_file = default_yaml_config_file
-else:
-    default_config_file = default_json_config_file
+# The default file has the yaml name under each of these names; `write_basic_config` writes JSON into it.
+default_config_file = default_json_config_file = default_yaml_config_file = os.path.join(
+    cache_dir, "default_config.yaml"
+)
 
 
 def load_config_from_file(config_file):
-    if config_file is not None:
-        if not os.path.isfile(config_file):
-            raise FileNotFoundError(
-                f"The passed configuration file `{config_file}` does not exist. "
-                "Please pass an existing file to `accelerate launch`, or use the default one "
-                "created through `accelerate config` and run `accelerate launch` "
-                "without the `--config_file` argument."
-            )
-    else:
+    if config_file is None:
         config_file = default_config_file
+    elif not os.path.isfile(config_file):
+        raise FileNotFoundError(
+            f"The passed configuration file `{config_file}` does not exist. "
+            "Please pass an existing file to `accelerate launch`, or use the default one "
+            "created through `accelerate config` and run `accelerate launch` "
+            "without the `--config_file` argument."
+        )
+    is_json = config_file.endswith(".json")
     with open(config_file, encoding="utf-8") as f:
-        if config_file.endswith(".json"):
-            if (
-                json.load(f).get("compute_environment", ComputeEnvironment.LOCAL_MACHINE)
-                == ComputeEnvironment.LOCAL_MACHINE
-            ):
-                config_class = ClusterConfig
-            else:
-                config_class = SageMakerConfig
-            return config_class.from_json_file(json_file=config_file)
-        else:
-            if (
-                yaml.safe_load(f).get("compute_environment", ComputeEnvironment.LOCAL_MACHINE)
-                == ComputeEnvironment.LOCAL_MACHINE
-            ):
-                config_class = ClusterConfig
-            else:
-                config_class = SageMakerConfig
-            return config_class.from_yaml_file(yaml_file=config_file)
+        config = json.load(f) if is_json else yaml.safe_load(f)
+    is_local = (
+        config.get("compute_environment", ComputeEnvironment.LOCAL_MACHINE) == ComputeEnvironment.LOCAL_MACHINE
+    )
+    config_class = ClusterConfig if is_local else SageMakerConfig
+    if is_json:
+        return config_class.from_json_file(json_file=config_file)
+    return config_class.from_yaml_file(yaml_file=config_file)
+
+
+def _convert_enums(value):
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, dict):
+        if not value:
+            return None
+        for key, item in value.items():
+            value[key] = _convert_enums(item)
+    return value
 
 
 @dataclass
@@ -81,83 +78,55 @@ class BaseConfig:
     debug: bool
 
     def to_dict(self):
+        """Converts the attributes in place too: enums to their values and empty dicts to None, which are left out."""
         result = self.__dict__
-        # For serialization, it's best to convert Enums to strings (or their underlying value type).
-
-        def _convert_enums(value):
-            if isinstance(value, Enum):
-                return value.value
-            if isinstance(value, dict):
-                if not bool(value):
-                    return None
-                for key1, value1 in value.items():
-                    value[key1] = _convert_enums(value1)
-            return value
-
         for key, value in result.items():
             result[key] = _convert_enums(value)
-        result = {k: v for k, v in result.items() if v is not None}
-        return result
+        return {k: v for k, v in result.items() if v is not None}
 
     @staticmethod
     def process_config(config_dict):
-        """
-        Processes `config_dict` and sets default values for any missing keys
-        """
-        if "compute_environment" not in config_dict:
-            config_dict["compute_environment"] = ComputeEnvironment.LOCAL_MACHINE
+        """Fills in place the keys that files of earlier versions lack or name differently."""
+        config_dict.setdefault("compute_environment", ComputeEnvironment.LOCAL_MACHINE)
         if "distributed_type" not in config_dict:
             raise ValueError("A `distributed_type` must be specified in the config file.")
-        if "num_processes" not in config_dict and config_dict["distributed_type"] == DistributedType.NO:
-            config_dict["num_processes"] = 1
-        if "mixed_precision" not in config_dict:
-            config_dict["mixed_precision"] = "fp16" if ("fp16" in config_dict and config_dict["fp16"]) else None
-        if "fp16" in config_dict:  # Convert the config to the new format.
-            del config_dict["fp16"]
-        if "dynamo_backend" in config_dict:  # Convert the config to the new format.
+        if config_dict["distributed_type"] == DistributedType.NO:
+            config_dict.setdefault("num_processes", 1)
+        fp16 = config_dict.pop("fp16", None)
+        config_dict.setdefault("mixed_precision", "fp16" if fp16 else None)
+        if "dynamo_backend" in config_dict:
             dynamo_backend = config_dict.pop("dynamo_backend")
             config_dict["dynamo_config"] = {} if dynamo_backend == "NO" else {"dynamo_backend": dynamo_backend}
-        if "use_cpu" not in config_dict:
-            config_dict["use_cpu"] = False
-        if "debug" not in config_dict:
-            config_dict["debug"] = False
-        if "enable_cpu_affinity" not in config_dict:
-            config_dict["enable_cpu_affinity"] = False
+        for key in ("use_cpu", "debug", "enable_cpu_affinity"):
+            config_dict.setdefault(key, False)
         return config_dict
+
+    @classmethod
+    def _from_dict(cls, config_dict, config_file):
+        config_dict = cls.process_config(config_dict)
+        extra_keys = sorted(set(config_dict.keys()) - set(cls.__dataclass_fields__.keys()))
+        if len(extra_keys) > 0:
+            raise ValueError(
+                f"The config file at {config_file} had unknown keys ({extra_keys}), please try upgrading your `accelerate`"
+                " version or fix (and potentially remove) these keys from your config file."
+            )
+        return cls(**config_dict)
 
     @classmethod
     def from_json_file(cls, json_file=None):
         json_file = default_json_config_file if json_file is None else json_file
         with open(json_file, encoding="utf-8") as f:
-            config_dict = json.load(f)
-        config_dict = cls.process_config(config_dict)
-        extra_keys = sorted(set(config_dict.keys()) - set(cls.__dataclass_fields__.keys()))
-        if len(extra_keys) > 0:
-            raise ValueError(
-                f"The config file at {json_file} had unknown keys ({extra_keys}), please try upgrading your `accelerate`"
-                " version or fix (and potentially remove) these keys from your config file."
-            )
-
-        return cls(**config_dict)
+            return cls._from_dict(json.load(f), json_file)
 
     def to_json_file(self, json_file):
         with open(json_file, "w", encoding="utf-8") as f:
-            content = json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
-            f.write(content)
+            f.write(json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n")
 
     @classmethod
     def from_yaml_file(cls, yaml_file=None):
         yaml_file = default_yaml_config_file if yaml_file is None else yaml_file
         with open(yaml_file, encoding="utf-8") as f:
-            config_dict = yaml.safe_load(f)
-        config_dict = cls.process_config(config_dict)
-        extra_keys = sorted(set(config_dict.keys()) - set(cls.__dataclass_fields__.keys()))
-        if len(extra_keys) > 0:
-            raise ValueError(
-                f"The config file at {yaml_file} had unknown keys ({extra_keys}), please try upgrading your `accelerate`"
-                " version or fix (and potentially remove) these keys from your config file."
-            )
-        return cls(**config_dict)
+            return cls._from_dict(yaml.safe_load(f), yaml_file)
 
     def to_yaml_file(self, yaml_file):
         with open(yaml_file, "w", encoding="utf-8") as f:
@@ -177,7 +146,7 @@ class BaseConfig:
 
 @dataclass
 class ClusterConfig(BaseConfig):
-    num_processes: int = -1  # For instance if we use SLURM and the user manually passes it in
+    num_processes: int = -1  # -1: every available device
     machine_rank: int = 0
     num_machines: int = 1
     gpu_ids: Optional[str] = None
@@ -188,22 +157,14 @@ class ClusterConfig(BaseConfig):
     main_training_function: str = "main"
     enable_cpu_affinity: bool = False
 
-    # args for FP8 training
     fp8_config: Optional[dict] = None
-    # args for deepspeed_plugin
     deepspeed_config: Optional[dict] = None
-    # args for fsdp
     fsdp_config: Optional[dict] = None
-    # args for parallelism config
     parallelism_config: Optional[dict] = None
-    # args for megatron_lm
     megatron_lm_config: Optional[dict] = None
-    # args for mpirun
     mpirun_config: Optional[dict] = None
-    # args for TPU
     downcast_bf16: bool = False
 
-    # args for TPU pods
     tpu_name: Optional[str] = None
     tpu_zone: Optional[str] = None
     tpu_use_cluster: bool = False
@@ -213,22 +174,19 @@ class ClusterConfig(BaseConfig):
     tpu_vm: list[str] = None
     tpu_env: list[str] = None
 
-    # args for dynamo
     dynamo_config: Optional[dict] = None
 
     def __post_init__(self):
-        if self.deepspeed_config is None:
-            self.deepspeed_config = {}
-        if self.fsdp_config is None:
-            self.fsdp_config = {}
-        if self.megatron_lm_config is None:
-            self.megatron_lm_config = {}
-        if self.mpirun_config is None:
-            self.mpirun_config = {}
-        if self.fp8_config is None:
-            self.fp8_config = {}
-        if self.parallelism_config is None:
-            self.parallelism_config = {}
+        for name in (
+            "deepspeed_config",
+            "fsdp_config",
+            "megatron_lm_config",
+            "mpirun_config",
+            "fp8_config",
+            "parallelism_config",
+        ):
+            if getattr(self, name) is None:
+                setattr(self, name, {})
         return super().__post_init__()
 
 

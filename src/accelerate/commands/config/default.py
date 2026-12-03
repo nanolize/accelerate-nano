@@ -18,25 +18,14 @@ from pathlib import Path
 
 from ...utils import get_distributed_backend, get_torch_accelerator_backend
 from .config_args import ClusterConfig, default_json_config_file
-from .config_utils import SubcommandHelpFormatter
+from .config_utils import CONFIG_FILE_LOCATION_HELP, SubcommandHelpFormatter
 
 
 description = "Create a default config file for Accelerate with only a few flags set."
 
 
 def write_basic_config(mixed_precision="no", save_location: str = default_json_config_file):
-    """
-    Creates and saves a basic cluster config to be used on a local machine with potentially multiple GPUs. Will also
-    set CPU if it is a CPU-only machine.
-
-    Args:
-        mixed_precision (`str`, *optional*, defaults to "no"):
-            Mixed Precision to use. Should be one of "no", "fp16", or "bf16"
-        save_location (`str`, *optional*, defaults to `default_json_config_file`):
-            Optional custom save location. Should be passed to `--config_file` when using `accelerate launch`. Default
-            location is inside the huggingface cache folder (`~/.cache/huggingface`) but can be overridden by setting
-            the `HF_HOME` environmental variable, followed by `accelerate/default_config.yaml`.
-    """
+    """Writes a config for the devices of this machine as JSON; returns its path, or False when the file exists."""
     path = Path(save_location)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -49,26 +38,24 @@ def write_basic_config(mixed_precision="no", save_location: str = default_json_c
         raise ValueError(
             f"`mixed_precision` should be one of 'no', 'fp16', 'bf16', or 'fp8'. Received {mixed_precision}"
         )
-    config = {
-        "compute_environment": "LOCAL_MACHINE",
-        "mixed_precision": mixed_precision,
-    }
     device_type, device_module = get_torch_accelerator_backend()
-    config["use_cpu"] = device_type is None
-    config["num_processes"] = 1
-    config["distributed_type"] = "NO"
-
+    num_processes = 1
+    distributed_type = "NO"
+    # only device types with a distributed backend can run one process per device
     if get_distributed_backend(device_type) is not None:
         num_devices = device_module.device_count()
-        config["num_processes"] = max(num_devices, 1)
+        num_processes = max(num_devices, 1)
         if num_devices > 1:
-            if device_type == "cuda":
-                config["distributed_type"] = "MULTI_GPU"
-            else:
-                config["distributed_type"] = f"MULTI_{device_type.upper()}"
-    config["debug"] = False
-    config["enable_cpu_affinity"] = False
-    config = ClusterConfig(**config)
+            distributed_type = "MULTI_GPU" if device_type == "cuda" else f"MULTI_{device_type.upper()}"
+    config = ClusterConfig(
+        compute_environment="LOCAL_MACHINE",
+        mixed_precision=mixed_precision,
+        use_cpu=device_type is None,
+        num_processes=num_processes,
+        distributed_type=distributed_type,
+        debug=False,
+        enable_cpu_affinity=False,
+    )
     config.to_json_file(path)
     return path
 
@@ -78,15 +65,9 @@ def default_command_parser(parser, parents):
     parser.add_argument(
         "--config_file",
         default=default_json_config_file,
-        help=(
-            "The path to use to store the config file. Will default to a file named default_config.yaml in the cache "
-            "location, which is the content of the environment `HF_HOME` suffixed with 'accelerate', or if you don't have "
-            "such an environment variable, your cache directory ('~/.cache' or the content of `XDG_CACHE_HOME`) suffixed "
-            "with 'huggingface'."
-        ),
+        help="The path to use to store the config file. " + CONFIG_FILE_LOCATION_HELP,
         dest="save_location",
     )
-
     parser.add_argument(
         "--mixed_precision",
         choices=["no", "fp16", "bf16"],

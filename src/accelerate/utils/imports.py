@@ -1,16 +1,5 @@
 # Copyright 2022 The HuggingFace Team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Licensed under the Apache License, Version 2.0; see the LICENSE file of the repository.
 
 import importlib
 import importlib.metadata
@@ -20,15 +9,13 @@ import warnings
 from functools import lru_cache, wraps
 
 import torch
-from packaging import version
-from packaging.version import parse
 
 from .constants import TORCH_DISTRIBUTED_BACKENDS
 from .environment import parse_flag_from_env, patch_environment, str_to_bool
 from .versions import compare_versions, is_torch_version
 
 
-# Try to run Torch native job in an environment with TorchXLA installed by setting this value to 0.
+# Setting USE_TORCH_XLA to 0 runs a native torch job where torch_xla is installed.
 USE_TORCH_XLA = parse_flag_from_env("USE_TORCH_XLA", default=True)
 
 _torch_xla_available = False
@@ -41,23 +28,24 @@ if USE_TORCH_XLA:
     except ImportError:
         pass
 
-# Keep it for is_tpu_available. It will be removed along with is_tpu_available.
 _tpu_available = _torch_xla_available
 
-# Cache this result has it's a C FFI call which can be pretty time-consuming
+# Cached because the underlying call is slow.
 _torch_distributed_available = torch.distributed.is_available()
 
 
 def _is_package_available(pkg_name, metadata_name=None):
-    # Check we're not importing a "pkg_name" directory somewhere but the actual library by trying to grab the version
-    package_exists = importlib.util.find_spec(pkg_name) is not None
-    if package_exists:
+    # Asking for the metadata tells an installed library from a directory that merely has its name.
+    if importlib.util.find_spec(pkg_name) is not None:
         try:
-            # Some libraries have different names in the metadata
-            _ = importlib.metadata.metadata(pkg_name if metadata_name is None else metadata_name)
+            importlib.metadata.metadata(metadata_name or pkg_name)
             return True
         except importlib.metadata.PackageNotFoundError:
             return False
+
+
+def _has_min_version(pkg_name, operation, version):
+    return bool(_is_package_available(pkg_name)) and compare_versions(pkg_name, operation, version)
 
 
 def is_torch_distributed_available() -> bool:
@@ -65,9 +53,7 @@ def is_torch_distributed_available() -> bool:
 
 
 def is_xccl_available():
-    if is_torch_version(">=", "2.7.0"):
-        return torch.distributed.distributed_c10d.is_xccl_available()
-    return False
+    return is_torch_version(">=", "2.7.0") and torch.distributed.distributed_c10d.is_xccl_available()
 
 
 def is_import_timer_available():
@@ -97,8 +83,7 @@ def is_schedulefree_available():
 def is_transformer_engine_available():
     if is_hpu_available():
         return _is_package_available("intel_transformer_engine", "intel-transformer-engine")
-    else:
-        return _is_package_available("transformer_engine", "transformer-engine")
+    return _is_package_available("transformer_engine", "transformer-engine")
 
 
 def is_transformer_engine_mxfp8_available():
@@ -114,40 +99,26 @@ def is_lomo_available():
 
 
 def is_cuda_available():
-    """
-    Checks if `cuda` is available via an `nvml-based` check which won't trigger the drivers and leave cuda
-    uninitialized.
-    """
+    # The NVML based check leaves CUDA uninitialized.
     with patch_environment(PYTORCH_NVML_BASED_CUDA_CHECK="1"):
-        available = torch.cuda.is_available()
-
-    return available
+        return torch.cuda.is_available()
 
 
 @lru_cache
 def is_torch_xla_available(check_is_tpu=False, check_is_gpu=False):
-    """
-    Check if `torch_xla` is available. To train a native pytorch job in an environment with torch xla installed, set
-    the USE_TORCH_XLA to false.
-    """
     assert not (check_is_tpu and check_is_gpu), "The check_is_tpu and check_is_gpu cannot both be true."
 
     if not _torch_xla_available:
         return False
-    elif check_is_gpu:
+    if check_is_gpu:
         return torch_xla.runtime.device_type() in ["GPU", "CUDA"]
-    elif check_is_tpu:
+    if check_is_tpu:
         return torch_xla.runtime.device_type() == "TPU"
-
     return True
 
 
 def is_torchao_available():
-    package_exists = _is_package_available("torchao")
-    if package_exists:
-        torchao_version = version.parse(importlib.metadata.version("torchao"))
-        return compare_versions(torchao_version, ">=", "0.6.1")
-    return False
+    return _has_min_version("torchao", ">=", "0.6.1")
 
 
 def is_deepspeed_available():
@@ -155,54 +126,37 @@ def is_deepspeed_available():
 
 
 def is_bf16_available(ignore_tpu=False):
-    "Checks if bf16 is supported, optionally ignoring the TPU"
     if is_torch_xla_available(check_is_tpu=True):
         return not ignore_tpu
     device_type, device_module = get_torch_accelerator_backend()
     if device_type == "mps":
         return torch.backends.mps.is_macos_or_newer(14, 0)
-    if device_type is not None:
-        if hasattr(device_module, "is_bf16_supported"):
-            return device_module.is_bf16_supported()
+    if device_type is not None and hasattr(device_module, "is_bf16_supported"):
+        return device_module.is_bf16_supported()
     return True
 
 
 def is_fp16_available():
-    "Checks if fp16 is supported"
-    if is_habana_gaudi1():
-        return False
-
-    return True
+    return not is_habana_gaudi1()
 
 
 def is_fp8_available():
-    "Checks if fp8 is supported"
     return is_transformer_engine_available() or is_torchao_available()
 
 
 def is_4bit_bnb_available():
-    package_exists = _is_package_available("bitsandbytes")
-    if package_exists:
-        bnb_version = version.parse(importlib.metadata.version("bitsandbytes"))
-        return compare_versions(bnb_version, ">=", "0.39.0")
-    return False
+    return _has_min_version("bitsandbytes", ">=", "0.39.0")
 
 
 def is_8bit_bnb_available():
-    package_exists = _is_package_available("bitsandbytes")
-    if package_exists:
-        bnb_version = version.parse(importlib.metadata.version("bitsandbytes"))
-        return compare_versions(bnb_version, ">=", "0.37.2")
-    return False
+    return _has_min_version("bitsandbytes", ">=", "0.37.2")
 
 
 def is_bnb_available(min_version=None):
     package_exists = _is_package_available("bitsandbytes")
     if package_exists and min_version is not None:
-        bnb_version = version.parse(importlib.metadata.version("bitsandbytes"))
-        return compare_versions(bnb_version, ">=", min_version)
-    else:
-        return package_exists
+        return compare_versions("bitsandbytes", ">=", min_version)
+    return package_exists
 
 
 def is_bitsandbytes_multi_backend_available():
@@ -221,8 +175,7 @@ def is_megatron_lm_available():
     if str_to_bool(os.environ.get("ACCELERATE_USE_MEGATRON_LM", "False")) == 1:
         if importlib.util.find_spec("megatron") is not None:
             try:
-                megatron_version = parse(importlib.metadata.version("megatron-core"))
-                if compare_versions(megatron_version, ">=", "0.8.0"):
+                if compare_versions("megatron-core", ">=", "0.8.0"):
                     return importlib.util.find_spec(".training", "megatron")
             except Exception as e:
                 warnings.warn(f"Parse Megatron version failed. Exception:{e}")
@@ -252,11 +205,7 @@ def is_triton_available():
 
 
 def is_aim_available():
-    package_exists = _is_package_available("aim")
-    if package_exists:
-        aim_version = version.parse(importlib.metadata.version("aim"))
-        return compare_versions(aim_version, "<", "4.0.0")
-    return False
+    return _has_min_version("aim", "<", "4.0.0")
 
 
 def is_tensorboard_available():
@@ -310,104 +259,72 @@ def is_matplotlib_available():
 
 
 def is_mlflow_available():
-    if _is_package_available("mlflow"):
-        return True
-
-    if importlib.util.find_spec("mlflow") is not None:
-        try:
-            _ = importlib.metadata.metadata("mlflow-skinny")
-            return True
-        except importlib.metadata.PackageNotFoundError:
-            return False
-    return False
+    return bool(_is_package_available("mlflow") or _is_package_available("mlflow", "mlflow-skinny"))
 
 
 def is_mps_available(min_version="1.12"):
-    "Checks if MPS device is available. The minimum version required is 1.12."
-    # With torch 1.12, you can use torch.backends.mps
-    # With torch 2.0.0, you can use torch.mps
     return is_torch_version(">=", min_version) and torch.backends.mps.is_available() and torch.backends.mps.is_built()
+
+
+def _device_available(name, check_device):
+    # `device_count` raises RuntimeError when no device of this kind is present.
+    if check_device:
+        try:
+            getattr(torch, name).device_count()
+            return getattr(torch, name).is_available()
+        except RuntimeError:
+            return False
+    return hasattr(torch, name) and getattr(torch, name).is_available()
 
 
 @lru_cache
 def is_mlu_available(check_device=False):
-    """
-    Checks if `mlu` is available via an `cndev-based` check which won't trigger the drivers and leave mlu
-    uninitialized.
-    """
     if importlib.util.find_spec("torch_mlu") is None:
         return False
 
     import torch_mlu  # noqa: F401
 
+    # The CNDEV based check leaves MLU uninitialized.
     with patch_environment(PYTORCH_CNDEV_BASED_MLU_CHECK="1"):
-        available = torch.mlu.is_available()
-
-    return available
+        return torch.mlu.is_available()
 
 
 @lru_cache
 def is_musa_available(check_device=False):
-    "Checks if `torch_musa` is installed and potentially if a MUSA is in the environment"
     if importlib.util.find_spec("torch_musa") is None:
         return False
 
     import torch_musa  # noqa: F401
 
-    if check_device:
-        try:
-            # Will raise a RuntimeError if no MUSA is found
-            _ = torch.musa.device_count()
-            return torch.musa.is_available()
-        except RuntimeError:
-            return False
-    return hasattr(torch, "musa") and torch.musa.is_available()
+    return _device_available("musa", check_device)
 
 
 @lru_cache
 def is_npu_available(check_device=False):
-    "Checks if `torch_npu` is installed and potentially if a NPU is in the environment"
     if importlib.util.find_spec("torch_npu") is None:
         return False
 
-    # NOTE: importing torch_npu may raise error in some envs
-    # e.g. inside cpu-only container with torch_npu installed
+    # The import itself can fail, e.g. in a CPU-only container.
     try:
         import torch_npu  # noqa: F401
     except Exception:
         return False
 
-    if check_device:
-        try:
-            # Will raise a RuntimeError if no NPU is found
-            _ = torch.npu.device_count()
-            return torch.npu.is_available()
-        except RuntimeError:
-            return False
-    return hasattr(torch, "npu") and torch.npu.is_available()
+    return _device_available("npu", check_device)
 
 
 @lru_cache
 def is_sdaa_available(check_device=False):
-    "Checks if `torch_sdaa` is installed and potentially if a SDAA is in the environment"
     if importlib.util.find_spec("torch_sdaa") is None:
         return False
 
     import torch_sdaa  # noqa: F401
 
-    if check_device:
-        try:
-            # Will raise a RuntimeError if no NPU is found
-            _ = torch.sdaa.device_count()
-            return torch.sdaa.is_available()
-        except RuntimeError:
-            return False
-    return hasattr(torch, "sdaa") and torch.sdaa.is_available()
+    return _device_available("sdaa", check_device)
 
 
 @lru_cache
 def is_hpu_available(init_hccl=False):
-    "Checks if `torch.hpu` is installed and potentially if a HPU is in the environment"
     if (
         importlib.util.find_spec("habana_frameworks") is None
         or importlib.util.find_spec("habana_frameworks.torch") is None
@@ -434,22 +351,9 @@ def is_habana_gaudi1():
 
 @lru_cache
 def is_xpu_available(check_device=False):
-    """
-    Checks if XPU acceleration is available via stock PyTorch (>=2.7) and
-    potentially if a XPU is in the environment
-    """
-
     if is_torch_version("<=", "2.6"):
         return False
-
-    if check_device:
-        try:
-            # Will raise a RuntimeError if no XPU is found
-            _ = torch.xpu.device_count()
-            return torch.xpu.is_available()
-        except RuntimeError:
-            return False
-    return hasattr(torch, "xpu") and torch.xpu.is_available()
+    return _device_available("xpu", check_device)
 
 
 @lru_cache
@@ -461,8 +365,7 @@ def is_neuron_available(check_device=False):
         try:
             import torch_neuronx  # noqa: F401
 
-            # Will raise a RuntimeError if no Neuron is found
-            _ = torch.neuron.device_count()
+            torch.neuron.device_count()
             return torch.neuron.is_available()
         except RuntimeError:
             return False
@@ -471,11 +374,10 @@ def is_neuron_available(check_device=False):
 
 
 def get_current_accelerator():
-    """Return the current `torch.accelerator` device, or `None` if there is none."""
     try:
         return torch.accelerator.current_accelerator()
     except RuntimeError as error:
-        # PyTorch 2.6 raises on CPU-only builds; later versions return None.
+        # torch 2.6 raises on CPU-only builds where later versions return None.
         if "Cannot access accelerator device when none is available" not in str(error):
             raise
         return None
@@ -483,13 +385,12 @@ def get_current_accelerator():
 
 @lru_cache
 def is_supa_available(check_device=False):
-    """Check for an available Biren SUPA backend registered with PyTorch."""
     device = get_current_accelerator()
     if device is None or device.type != "supa":
         return False
     if check_device:
         try:
-            _ = torch.accelerator.device_count()
+            torch.accelerator.device_count()
             return torch.accelerator.is_available()
         except RuntimeError:
             return False
@@ -497,19 +398,11 @@ def is_supa_available(check_device=False):
 
 
 def get_torch_accelerator_backend(check_available: bool = True):
-    """Return the accelerator type and API module, or `(None, None)` if none is detected.
-
-    An explicit set of backends uses native modules, such as `torch.cuda` or `torch.xpu`.
-    Other backends use the public `torch.accelerator` APIs.
-
-    Availability checks reuse the existing backend helpers when available.
-    Set `check_available=False` to discover the backend without probing device availability,
-    for example when selecting a launcher before forking.
-    """
+    # Returns (device type, module with its device API), or (None, None) without an accelerator.
+    # `check_available=False` finds the backend without probing devices, e.g. before forking.
     device = get_current_accelerator()
     if device is not None:
-        # Preserve backend-specific checks, including CUDA's NVML and MLU's CNDEV paths,
-        # which avoid initializing device runtimes before a fork when available.
+        # The helpers avoid initializing device runtimes where they can (NVML for CUDA, CNDEV for MLU).
         availability_checks = {
             "cuda": is_cuda_available,
             "mps": is_mps_available,
@@ -522,13 +415,11 @@ def get_torch_accelerator_backend(check_available: bool = True):
             "neuron": is_neuron_available,
             "supa": is_supa_available,
         }
-        availability_check = availability_checks.get(device.type, torch.accelerator.is_available)
-        if not check_available or availability_check():
-            # These backends still use their native APIs for compatibility with older PyTorch versions.
-            if device.type in {"cuda", "mps", "mlu", "sdaa", "musa", "npu", "hpu", "xpu", "neuron"}:
+        if not check_available or availability_checks.get(device.type, torch.accelerator.is_available)():
+            if device.type in availability_checks and device.type != "supa":
                 return device.type, torch.get_device_module(device.type)
             return device.type, torch.accelerator
-    # These integrations may need their own discovery/registration before PyTorch sees them.
+    # These two may need their own registration before torch sees them.
     if is_hpu_available():
         return "hpu", torch.hpu
     if is_neuron_available():
@@ -537,7 +428,6 @@ def get_torch_accelerator_backend(check_available: bool = True):
 
 
 def get_distributed_backend(device_type: str | None) -> str | None:
-    """Return the device's default distributed backend, or `None` when unsupported."""
     if device_type == "xpu" and not is_xccl_available():
         return None
     return TORCH_DISTRIBUTED_BACKENDS.get(device_type)
@@ -551,20 +441,11 @@ def is_torchdata_available():
     return _is_package_available("torchdata")
 
 
-# TODO: Remove this function once stateful_dataloader is a stable feature in torchdata.
 def is_torchdata_stateful_dataloader_available():
-    package_exists = _is_package_available("torchdata")
-    if package_exists:
-        torchdata_version = version.parse(importlib.metadata.version("torchdata"))
-        return compare_versions(torchdata_version, ">=", "0.8.0")
-    return False
+    return _has_min_version("torchdata", ">=", "0.8.0")
 
 
 def torchao_required(func):
-    """
-    A decorator that ensures the decorated function is only called when torchao is available.
-    """
-
     @wraps(func)
     def wrapper(*args, **kwargs):
         if not is_torchao_available():
@@ -576,12 +457,7 @@ def torchao_required(func):
     return wrapper
 
 
-# TODO: Rework this into `utils.deepspeed` and migrate the "core" chunks into `accelerate.deepspeed`
 def deepspeed_required(func):
-    """
-    A decorator that ensures the decorated function is only called when deepspeed is enabled.
-    """
-
     @wraps(func)
     def wrapper(*args, **kwargs):
         from accelerate.state import AcceleratorState
@@ -598,5 +474,4 @@ def deepspeed_required(func):
 
 
 def is_numpy_available(min_version="1.25.0"):
-    numpy_version = parse(importlib.metadata.version("numpy"))
-    return compare_versions(numpy_version, ">=", min_version)
+    return compare_versions("numpy", ">=", min_version)

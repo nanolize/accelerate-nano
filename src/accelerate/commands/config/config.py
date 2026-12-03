@@ -20,8 +20,8 @@ import os
 from accelerate.utils import ComputeEnvironment
 
 from .cluster import get_cluster_input
-from .config_args import cache_dir, default_config_file, default_yaml_config_file, load_config_from_file  # noqa: F401
-from .config_utils import _ask_field, _ask_options, _convert_compute_environment  # noqa: F401
+from .config_args import cache_dir, default_yaml_config_file
+from .config_utils import CONFIG_FILE_LOCATION_HELP, _ask_options, _convert_compute_environment
 from .sagemaker import get_sagemaker_input
 
 
@@ -35,10 +35,8 @@ def get_user_input():
         _convert_compute_environment,
     )
     if compute_environment == ComputeEnvironment.AMAZON_SAGEMAKER:
-        config = get_sagemaker_input()
-    else:
-        config = get_cluster_input()
-    return config
+        return get_sagemaker_input()
+    return get_cluster_input()
 
 
 def config_command_parser(subparsers=None):
@@ -50,12 +48,7 @@ def config_command_parser(subparsers=None):
     parser.add_argument(
         "--config_file",
         default=None,
-        help=(
-            "The path to use to store the config file. Will default to a file named default_config.yaml in the cache "
-            "location, which is the content of the environment `HF_HOME` suffixed with 'accelerate', or if you don't have "
-            "such an environment variable, your cache directory ('~/.cache' or the content of `XDG_CACHE_HOME`) suffixed "
-            "with 'huggingface'."
-        ),
+        help="The path to use to store the config file. " + CONFIG_FILE_LOCATION_HELP,
     )
 
     if subparsers is not None:
