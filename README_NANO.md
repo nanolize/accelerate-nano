@@ -9,11 +9,11 @@
 [![Rewritten Tokens](https://img.shields.io/badge/rewritten_tokens-%E2%88%9243.6%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
 [![Behavior Checks](https://img.shields.io/badge/behavior_checks-153%2F153_pass-76B900?style=flat&labelColor=050607)](#3-verification--benchmarks)
 [![License](https://img.shields.io/badge/license-Apache--2.0-4C7614?style=flat&labelColor=050607)](LICENSE)
-[![Companion GPU Demo](https://img.shields.io/badge/demo-project_page-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/results/accelerate/)
+[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/results/accelerate/)
 
 A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`huggingface/accelerate`](https://github.com/huggingface/accelerate/tree/bcc1fe6c8a53945effd3987caf6ee2069148ae84) at commit `bcc1fe6c` — **43.6% fewer rewritten tokens** (**−39.0%** across the whole repository), keeping all **49 / 49 capabilities** and passing all **153 / 153 frozen behavior checks** and **7 / 7 installation checks** (CPU-only run `acccpu1`).
 
-> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff HEAD~1 HEAD`.
+> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff 51a8967f 47503255` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
 
@@ -34,7 +34,7 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`h
 | **Performance Criteria** | Not measured (`performance_not_measured` — all 4 GPU claims skipped on CPU-only run) |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
 | **Harness & Agent** | *nanolize* (`main@2841a15f`) · Claude Fable 5.2 (`effort=high`, `scope=all`, `performance=on`, CPU-only `acccpu1`) · `2026-12-02` |
-| **Companion Project Demo** | [nanolize.github.io/nanolize-project-page/results/accelerate/](https://nanolize.github.io/nanolize-project-page/results/accelerate/) *(showcases the companion GPU-verified run `acc3` from the same commit `bcc1fe6c`)* |
+| **Interactive Demo** | [nanolize.github.io/nanolize-project-page/results/accelerate/](https://nanolize.github.io/nanolize-project-page/results/accelerate/) |
 
 ---
 
@@ -68,9 +68,9 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 | **Performance criteria** | **Not measured (0 / 4)** | All 4 declared benchmarks require GPUs (`big-model-inference`, `regional-compilation`, `fsdp2-memory`, `gradient-accumulation-sync`) |
 | **Upstream unit test replay** | **0 regressions** | Of 396 tests left out at conversion (276 kept, 30 migrated, 90 unverified): 230 kept replayed (159 passed on both), 114 coupled replayed (59 passed on both); 5 files not replayed |
 
-### 3.2 Companion GPU Demo Reference
+### 3.2 Project-Page Demo Reference (GPU)
 
-- The interactive project-page demo at [nanolize.github.io/nanolize-project-page/results/accelerate/](https://nanolize.github.io/nanolize-project-page/results/accelerate/) evaluates the companion GPU-verified run (`acc3`) from the same base commit `bcc1fe6c` and harness version `2841a15f` (`144 / 144` behavior checks, `4 / 4` H100 GPU performance criteria, `6 / 6` byte-identical script outputs, `0.96×`–`1.05×` speed).
+- The interactive project-page demo at [nanolize.github.io/nanolize-project-page/results/accelerate/](https://nanolize.github.io/nanolize-project-page/results/accelerate/) evaluates the code of this repository against base commit `bcc1fe6c` on NVIDIA H100 GPUs, after delivery: `6 / 6` byte-identical script outputs (training on one GPU, mixed precision, two GPUs, big-model dispatch, save and resume, refused inputs), `0.98×`–`1.03×` speed on six benchmarks, and the same result of the repository's own 41 test files on both trees (`477` passed, `7` failed, `172` skipped).
 - This repository specifically archives the **CPU-only run (`acccpu1`)**, where GPU execution and GPU performance benchmarks were not run.
 
 ---
@@ -159,7 +159,7 @@ python -m pytest tests
 - **Consolidated modules**: 6 source files were merged into fewer files — notably the `src/accelerate/commands/menu/` package was consolidated into a single `src/accelerate/commands/menu.py` (`3,624` tokens). Overall, 5 internal module paths and 5 unused public symbols (`4` methods of `BulletMenu` and `is_torch_xpu_tensor`) were removed, with `0` contract names dropped.
 - **Non-functional repo files trimmed**: `.devcontainer/`, `.pre-commit-config.yaml`, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`, `Makefile`, most `.github/workflows/` CI files, Sphinx markdown docs/images, and per-directory READMEs were removed during nanolization.
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here, and [`LICENSE`](LICENSE) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`HEAD~1`) is the unmodified upstream snapshot at `bcc1fe6c`; Commit 2 (`HEAD`) applies the nanolized rewrite and documentation.
+- **Inspecting exact changes**: Commit 1 (`51a8967f`) is the unmodified upstream snapshot at `bcc1fe6c`; Commit 2 (`47503255`) applies the nanolized rewrite and documentation. Later commits change this document only.
 
 ---
 
