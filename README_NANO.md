@@ -4,14 +4,14 @@
 
 # accelerate-nano
 
-[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/)
+[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/)
 [![Upstream](https://img.shields.io/badge/upstream-huggingface%2Faccelerate%40bcc1fe6c-050607?style=flat&labelColor=16181B)](https://github.com/huggingface/accelerate/tree/bcc1fe6c8a53945effd3987caf6ee2069148ae84)
-[![Rewritten Tokens](https://img.shields.io/badge/rewritten_tokens-%E2%88%9243.6%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
+[![Source Tokens](https://img.shields.io/badge/source_tokens-%E2%88%9242.5%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
 [![Behavior Checks](https://img.shields.io/badge/behavior_checks-153%2F153_pass-76B900?style=flat&labelColor=050607)](#3-verification--benchmarks)
 [![License](https://img.shields.io/badge/license-Apache--2.0-4C7614?style=flat&labelColor=050607)](LICENSE)
-[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/results/accelerate/)
+[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/results/accelerate/)
 
-A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`huggingface/accelerate`](https://github.com/huggingface/accelerate/tree/bcc1fe6c8a53945effd3987caf6ee2069148ae84) at commit `bcc1fe6c` — **43.6% fewer rewritten tokens** (**−39.0%** across the whole repository), keeping all **49 / 49 capabilities** and passing all **153 / 153 frozen behavior checks** and **7 / 7 installation checks** (CPU-only run `acccpu1`).
+A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`huggingface/accelerate`](https://github.com/huggingface/accelerate/tree/bcc1fe6c8a53945effd3987caf6ee2069148ae84) at commit `bcc1fe6c` — **42.5% fewer source tokens** (`382,004 → 219,543`; **−43.6%** with the rewritten configuration files, **−39.0%** across the whole repository), keeping all **49 / 49 capabilities** and passing all **153 / 153 frozen behavior checks** and **7 / 7 installation checks** (CPU-only run `acccpu1`).
 
 > The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff 51a8967f 47503255` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
@@ -26,6 +26,7 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`h
 | **License** | Apache License 2.0 ([`LICENSE`](LICENSE)) |
 | **Domain / Language** | PyTorch distributed training & big-model inference · Python |
 | **Scope** | `all` — **49 / 49** capabilities retained (`0` dropped) |
+| **Source-Only Size** | `382,004 → 219,543` tokens (**−42.5%**, 57.47% retained) |
 | **Rewritten Code Size** | `397,519 → 224,069` tokens (**−43.6%**, 56.37% retained) · `46,985 → 29,152` lines (**−38.0%**) |
 | **Kept Verbatim** | `28` files · `47,185` tokens (byte-identical to upstream) |
 | **Whole Repository Size** | `444,704 → 271,254` tokens (**−39.0%**, 61.00% retained; source & config, excluding tests) |
@@ -33,8 +34,9 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`h
 | **Installation Checks** | **7 / 7 passed** (build, install, import, CLI entrypoints) |
 | **Performance Criteria** | Not measured (`performance_not_measured` — all 4 GPU claims skipped on CPU-only run) |
 | **Run Status** | `completed_with_gaps` (see [Section 4](#4-verification-scope--known-gaps)) |
+| **Run Cost & Wall Time** | `$274.04` · `2h 23min` |
 | **Harness & Agent** | *nanolize* (`main@2841a15f`) · Claude Fable 5.2 (`effort=high`, `scope=all`, `performance=on`, CPU-only `acccpu1`) · `2026-12-02` |
-| **Interactive Demo** | [nanolize.github.io/nanolize-project-page/results/accelerate/](https://nanolize.github.io/nanolize-project-page/results/accelerate/) |
+| **Interactive Demo** | [nvlabs.github.io/nanolize/results/accelerate/](https://nvlabs.github.io/nanolize/results/accelerate/) |
 
 ---
 
@@ -67,10 +69,11 @@ Measured across source and configuration files (excluding tests; tiktoken `cl100
 | **Installation checks** | **7 / 7 pass** | Package installs cleanly and exposes the `accelerate` CLI entrypoints |
 | **Performance criteria** | **Not measured (0 / 4)** | All 4 declared benchmarks require GPUs (`big-model-inference`, `regional-compilation`, `fsdp2-memory`, `gradient-accumulation-sync`) |
 | **Upstream unit test replay** | **0 regressions** | Of 396 tests left out at conversion (276 kept, 30 migrated, 90 unverified): 230 kept replayed (159 passed on both), 114 coupled replayed (59 passed on both); 5 files not replayed |
+| **Run cost & wall time** | `$274.04` · `2h 23min` | End-to-end *nanolize* rewrite run |
 
 ### 3.2 Project-Page Demo Reference (GPU)
 
-- The interactive project-page demo at [nanolize.github.io/nanolize-project-page/results/accelerate/](https://nanolize.github.io/nanolize-project-page/results/accelerate/) evaluates the code of this repository against base commit `bcc1fe6c` on NVIDIA H100 GPUs, after delivery: `6 / 6` byte-identical script outputs (training on one GPU, mixed precision, two GPUs, big-model dispatch, save and resume, refused inputs), `0.98×`–`1.03×` speed on six benchmarks, and the same result of the repository's own 41 test files on both trees (`477` passed, `7` failed, `172` skipped).
+- The interactive project-page demo at [nvlabs.github.io/nanolize/results/accelerate/](https://nvlabs.github.io/nanolize/results/accelerate/) evaluates the code of this repository against base commit `bcc1fe6c` on NVIDIA H100 GPUs, after delivery: `6 / 6` byte-identical script outputs (training on one GPU, mixed precision, two GPUs, big-model dispatch, save and resume, refused inputs), `0.98×`–`1.03×` speed on six benchmarks, and the same result of the repository's own 41 test files on both trees (`477` passed, `7` failed, `172` skipped).
 - This repository specifically archives the **CPU-only run (`acccpu1`)**, where GPU execution and GPU performance benchmarks were not run.
 
 ---
@@ -165,9 +168,9 @@ python -m pytest tests
 
 ## 7. About *nanolize*, License & Citation
 
-[*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
+[*nanolize*](https://nvlabs.github.io/nanolize/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
 
-- **Project Page**: [nanolize.github.io/nanolize-project-page/](https://nanolize.github.io/nanolize-project-page/)
+- **Project Page**: [nvlabs.github.io/nanolize/](https://nvlabs.github.io/nanolize/)
 - **Documentation**: [ggeeyyi.github.io/nanolize-docs/](https://ggeeyyi.github.io/nanolize-docs/)
 - **Organization**: [github.com/nanolize](https://github.com/nanolize)
 
